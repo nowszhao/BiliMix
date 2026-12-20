@@ -569,6 +569,9 @@ def continue_after_sentence_confirmation(task_id: str):
             def _confucius_cancel():
                 return is_cancelled(task_id)
 
+            style = (task.get("tts_style") or "").strip()
+            style_map = {idx: style for idx in translated_indices} if style else {}
+
             tts_audio_map = synthesize_sentences_with_confucius_tts(
                 segments,
                 translated_indices,
@@ -580,6 +583,7 @@ def continue_after_sentence_confirmation(task_id: str):
                 cancel_check=_confucius_cancel,
                 progress_cb=_confucius_progress,
                 task_id=task_id,
+                style_map=style_map,
             )
 
         if is_cancelled(task_id):
@@ -998,6 +1002,8 @@ def _synthesis_resume(task_id):
             confucius_ref_map = _build_confucius_ref_map(
                 task_id, segments, missing_indices
             )
+            style = (task.get("tts_style") or "").strip()
+            style_map = {idx: style for idx in missing_indices} if style else {}
             new_tts = synthesize_sentences_with_confucius_tts(
                 segments,
                 missing_indices,
@@ -1009,6 +1015,7 @@ def _synthesis_resume(task_id):
                 cancel_check=_cancel,
                 progress_cb=_progress,
                 task_id=task_id,
+                style_map=style_map,
             )
         except InterruptedError:
             update_task(task_id, status="cancelled", message="重试已被取消")

@@ -27,6 +27,7 @@ def test_queued_analysis_manifest_submission_and_persistence(tmp_path,monkeypatc
     monkeypatch.setattr(config,'AUTH_ENABLED',False)
     monkeypatch.setattr(config,'SKIP_CONFIRMATION',True)
     monkeypatch.setattr(config,'SENTENCE_TTS_VOICE_CLONE',True)
+    monkeypatch.setattr(config,'TTS_ENGINE','voxcpm')
     media=tmp_path/'source.mp4';media.write_bytes(b'owned test media')
     from pydub.generators import Sine
     audio=tmp_path/'source.wav'
@@ -44,8 +45,10 @@ def test_queued_analysis_manifest_submission_and_persistence(tmp_path,monkeypatc
         raise AssertionError('Skill translation must never be replaced on the server')
     monkeypatch.setattr(wa,'translate_sentences',forbidden_translation)
     captured=[]
+    styles=[]
     def synth(segments,indices,translations,*args,**kwargs):
         captured.append(kwargs['ref_audio_map'])
+        styles.append(kwargs.get('style_map'))
         return {i:str(audio) for i in indices}
     monkeypatch.setattr(wa,'synthesize_sentences_with_confucius_tts',synth)
     def mix(**kwargs):
@@ -66,10 +69,11 @@ def test_queued_analysis_manifest_submission_and_persistence(tmp_path,monkeypatc
     manifest,_=manifest_fixture();manifest['analysis_id']=aid;manifest['source_media_sha256']=file_sha256(media)
     subtitle=tmp_path/'work.ass'
     subtitle.write_text('[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,A,0,0,0,,Hello || 你好。\n',encoding='utf-8')
-    response=client.post('/api/submit',json=dict(type='video',local_path=str(media),subtitle_path=str(subtitle),dub_manifest=manifest,analysis_id=aid,tts_reference_mode=reference_mode))
+    response=client.post('/api/submit',json=dict(type='video',local_path=str(media),subtitle_path=str(subtitle),dub_manifest=manifest,analysis_id=aid,tts_reference_mode=reference_mode,tts_style='讲故事 温柔生动。'))
     assert response.status_code==200,response.get_json()
     tid=response.get_json()['task_id'];task=wait_for(tm,tid,{'completed','error'})
     assert task['status']=='completed',task
+    assert styles[0] == {0: '讲故事 温柔生动', 1: '讲故事 温柔生动', 2: '讲故事 温柔生动'}
     if reference_mode == 'speaker':
         assert captured[0][0]==captured[0][2]!=captured[0][1]
     else:
@@ -79,9 +83,11 @@ def test_queued_analysis_manifest_submission_and_persistence(tmp_path,monkeypatc
     assert state['_dub_manifest']==manifest
     assert state['_reference_manifest']['A']['speaker']=='A'
     assert state['tts_reference_mode'] == reference_mode
+    assert state['tts_style'] == '讲故事 温柔生动'
     assert state['_tts_reference_manifest']['mode'] == reference_mode
     result=client.get(f'/api/task/{tid}/result').get_json()
     assert result['tts_reference_mode'] == reference_mode
+    assert result['tts_style'] == '讲故事 温柔生动'
     assert all(u['actual_mode'] == reference_mode for u in result['tts_reference_manifest']['units'])
     # The console needs both clocks: dubbed playback must not be seeked with
     # source time, and long videos must not be truncated at 20 rows.
@@ -246,3 +252,20 @@ def test_queued_refined_video_is_fully_recoverable_before_any_model_starts(tmp_p
     assert restored['type']=='video' and restored['_dub_manifest']==manifest
     assert restored['_analysis_id']==aid and restored['_subtitle_path']==str(subtitle)
     assert restored['tts_reference_mode']=='segment'
+
+
+def test_invalid_or_unsupported_tts_style_is_400(tmp_path, monkeypatch):
+    from services.web_app import app
+    monkeypatch.setattr(config, 'AUTH_ENABLED', False)
+    media = tmp_path / 'source.mp3'
+    media.write_bytes(b'media')
+    client = app.test_client()
+    response = client.post('/api/submit', json={
+        'type': 'audio', 'local_path': str(media), 'tts_style': '语' * 41})
+    assert response.status_code == 400
+    assert response.get_json()['code'] == 'invalid_style'
+    monkeypatch.setattr(config, 'TTS_ENGINE', 'confucius-tts')
+    response = client.post('/api/submit', json={
+        'type': 'audio', 'local_path': str(media), 'tts_style': '温柔'})
+    assert response.status_code == 400
+    assert response.get_json()['code'] == 'unsupported_style'

@@ -20,6 +20,7 @@ from core.files import atomic_json
 POLICY_VERSION = 2
 SEED_VERSION = 1  # Keep the same first reading when only the acceptance rules change.
 MAX_ATTEMPTS = 4
+SEED_POLICIES = ('text', 'voice')
 TARGET_CPS = 4.8
 # Keep neighbouring lines within ~±8% of the target rate; the old 3.5-6.0
 # band let consecutive sentences differ by 1.7x, which sounds uneven.
@@ -62,6 +63,24 @@ def plan_narration(text, language):
     if current:
         chunks.append(current)
     return chunks
+
+
+def _seed_from(identity):
+    encoded = json.dumps(identity, ensure_ascii=False).encode()
+    return int.from_bytes(hashlib.sha256(encoded).digest()[:4], 'big')
+
+
+def voice_seed(reference_hash, seed_context='', slot=0):
+    """Stable seed for one voice profile, independent of sentence text.
+
+    Slot 0 is the regular take. Higher slots are deterministic backups used
+    only when a take fails a hard timing check, so a bad sentence can be
+    regenerated without re-sampling every other sentence of the speaker.
+    """
+    identity = [SEED_VERSION, 'voice', reference_hash, seed_context]
+    if slot:
+        identity.append(slot)
+    return _seed_from(identity)
 
 
 def _measure(audio, sample_rate, text, language):
@@ -116,28 +135,36 @@ def _measure(audio, sample_rate, text, language):
 
 
 def synthesize_narration(text, language, reference_hash, generate, sample_rate, seed_context='',
-                         *, max_attempts=MAX_ATTEMPTS, rate_profile=None):
-    """Retry outliers without time-stretching or switching speaker references.
+                         *, max_attempts=MAX_ATTEMPTS, rate_profile=None,
+                         seed_policy='text'):
+    """Synthesize one utterance with timing checks and a deterministic seed.
 
-    Typical Chinese rate candidates stop immediately. Up to three deterministic
-    candidates are compared for outliers; unsafe outputs fail, mild remaining
-    deviations are retained with a warning. Seeds do not depend on queue order.
+    ``seed_policy='voice'`` keeps one seed per reference profile across every
+    sentence; valid takes are accepted immediately, and backup slots are only
+    used when a take fails a hard timing check. The default ``'text'`` policy
+    preserves the legacy per-sentence seeds used by other engines.
     """
     if sample_rate <= 0:
         raise ValueError('Invalid sample rate')
+    if seed_policy not in SEED_POLICIES:
+        raise ValueError(f'Unknown seed policy: {seed_policy!r}')
     target_cps, soft_cps = rate_profile or (TARGET_CPS, SOFT_CPS)
     chunks = plan_narration(text, language)
     report = dict(schema_version=1, policy_version=POLICY_VERSION, language=language,
-                  reference_sha256=reference_hash, chunk_count=len(chunks), chunks=[])
+                  reference_sha256=reference_hash, chunk_count=len(chunks), chunks=[],
+                  seed_policy=seed_policy)
     outputs = []
     for index, chunk in enumerate(chunks):
         item = dict(index=index, text_sha256=hashlib.sha256(chunk.encode()).hexdigest(), attempts=[])
         report['chunks'].append(item)
         best = None
         for attempt in range(max_attempts):
-            identity = json.dumps([SEED_VERSION, reference_hash, language, chunk,
-                                   seed_context, attempt], ensure_ascii=False)
-            seed = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:4], 'big')
+            if seed_policy == 'voice':
+                seed = voice_seed(reference_hash, seed_context, attempt)
+            else:
+                identity = json.dumps([SEED_VERSION, reference_hash, language, chunk,
+                                       seed_context, attempt], ensure_ascii=False)
+                seed = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:4], 'big')
             # BiliMix owns Chinese phrasing; prevent the engine from hard-cutting
             # a planned clause at its internal default 80-character boundary.
             limit = max(256, len(chunk)*4) if language == 'zh' else 80
@@ -151,7 +178,9 @@ def synthesize_narration(text, language, reference_hash, generate, sample_rate, 
             score = abs(math.log(rate/target_cps)) if rate else 0
             if best is None or score < best[0]:
                 best = score, audio, attempt
-            if rate is None or soft_cps[0] <= rate <= soft_cps[1]:
+            # A fixed voice seed must not be resampled for a soft rate warning;
+            # only hard failures above move on to the next backup slot.
+            if seed_policy == 'voice' or rate is None or soft_cps[0] <= rate <= soft_cps[1]:
                 break
         if best is None:
             raise NarrationQualityError(report)

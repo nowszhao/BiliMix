@@ -44,15 +44,16 @@ def test_normal_utterance_writes_wav_and_engine_report(tmp_path):
     assert len(model.calls) >= 1
 
 
-def test_short_line_draws_three_candidates(tmp_path):
+def test_short_line_uses_fixed_seed_single_call(tmp_path):
+    """短句不再抽多个随机种子，保持和上下文同一音色。"""
     model = _FakeModel(0.9)
     job = _job(tmp_path, "好")
     voxcpm_worker.synthesize_job(model, job, lambda seed: None, 16000,
                                  {"model": "openbmb/VoxCPM2"})
-    assert len(model.calls) == 3
+    assert len(model.calls) == 1
 
 
-def test_short_line_keeps_candidate_closest_to_natural_duration(tmp_path):
+def test_failed_short_line_retries_backup_slot_within_profile(tmp_path):
     class _VariableModel(_FakeModel):
         def generate(self, **kwargs):
             self.calls.append(kwargs["text"])
@@ -63,9 +64,12 @@ def test_short_line_keeps_candidate_closest_to_natural_duration(tmp_path):
     job = _job(tmp_path, "嗯")
     voxcpm_worker.synthesize_job(model, job, lambda seed: None, 16000,
                                  {"model": "openbmb/VoxCPM2"})
-    assert len(model.calls) == 3
+    assert len(model.calls) == 2, "只有硬性失败才换同一音色的备用槽位"
     import soundfile as sf
     assert sf.info(job["output_path"]).duration < 1.5
+    report = json.loads(Path(job["output_path"] + ".quality.json").read_text(encoding="utf-8"))
+    assert report["seed_policy"] == "voice"
+    assert report["chunks"][0]["selected_attempt"] == 1
 
 
 def test_reference_transcript_enables_continuation_cloning(tmp_path):

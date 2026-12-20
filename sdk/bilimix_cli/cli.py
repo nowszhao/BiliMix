@@ -351,6 +351,8 @@ def cmd_task_submit(args, client):
     if args.title:
         body["title"] = args.title
     body["tts_reference_mode"] = getattr(args, "tts_reference_mode", "speaker")
+    if getattr(args, "tts_style", None):
+        body["tts_style"] = args.tts_style
     if body["tts_reference_mode"] == "segment":
         capabilities = client.get("/api")
         if "segment" not in capabilities.get("tts_reference_modes", []):
@@ -1337,6 +1339,8 @@ def build_parser():
     p.add_argument("--keep-bgm", action="store_true", help="保留原音频/视频背景音乐")
     p.add_argument("--tts-reference-mode", choices=["speaker", "segment"], default="speaker",
                    help="speaker: 同人物固定参考（默认）；segment: 每个完整配音句参考对应原声，不合格时回退同人物参考")
+    p.add_argument("--tts-style",
+                   help="配音语气/节奏指令（≤40 字符，仅 VoxCPM2），同任务所有句子共用；默认不加")
     p.add_argument("--duration", help="预知时长 (如 01:23:45 或 142)")
     p.add_argument("--subtitle-path",
                    help="服务端外部双语字幕文件路径 (.ass, || 分隔英文和中文)，"

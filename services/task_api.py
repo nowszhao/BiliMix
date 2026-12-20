@@ -21,6 +21,7 @@ from core.task_manager import (
 from core.task_queue import task_queue
 from application import task_execution as execution
 from pipeline.tts_references import validate_reference_mode
+from pipeline.tts_direct import normalize_style
 from pipeline.speaker_analysis import confirm_speakers, atomic_json
 from pipeline.dubbing_plan import validate_manifest, file_sha256
 from services.shared import generate_task_id
@@ -133,6 +134,15 @@ def submit_task():
         )
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    try:
+        tts_style = normalize_style(data.get("tts_style"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_style"}), 400
+    if tts_style and getattr(config, "TTS_ENGINE", "") != "voxcpm":
+        return jsonify({
+            "error": "当前合成引擎不支持 tts_style 语气指令，请去掉该字段",
+            "code": "unsupported_style",
+        }), 400
     local_path = data.get("local_path", "").strip()
     audio_url = data.get("url", "").strip()
     video_url = data.get("video_url", "").strip()
@@ -243,6 +253,7 @@ def submit_task():
             "type": task_type,
             "skip_confirmation": skip_confirmation,
             "tts_reference_mode": reference_mode,
+            "tts_style": tts_style,
             "status": "downloading",
             "step": "download",
             "progress": 0,

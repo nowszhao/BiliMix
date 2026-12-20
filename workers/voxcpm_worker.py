@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import random
-import re
 import sys
 import time
 from pathlib import Path
@@ -24,21 +23,15 @@ from pipeline.tts_narration import (
     synthesize_narration, write_synthesis,
 )
 
-HAN = re.compile(r"[\u3400-\u9fff]")
-
-
-def _han_count(text):
-    return len(HAN.findall(text))
-
 
 def synthesize_job(model, job, set_seed, sample_rate, cfg):
-    """Synthesize one complete utterance; short lines get multi-candidate screening.
+    """Synthesize one complete utterance with a fixed per-voice seed.
 
-    VoxCPM2 occasionally emits training-data leakage for 1-3 character lines
-    (e.g. a subscription slogan) which shows up as a far too long waveform.
-    For short lines we draw three candidates and keep the one whose duration
-    is closest to a natural short reply. This is an acoustic heuristic, not
-    pronunciation verification; ASR spot checks are still required.
+    Reference cloning supplies the timbre; every sentence of the same speaker
+    reuses the same seed and optional style instruction. Short lines no longer
+    draw random candidates, so they keep the same voice as surrounding lines.
+    Hard timing failures retry deterministic backup slots of the same profile;
+    soft rate warnings are accepted without resampling.
     """
     reference = job["ref_audio"]
     output = job["output_path"]
@@ -78,15 +71,6 @@ def synthesize_job(model, job, set_seed, sample_rate, cfg):
         # measuring the clean chunk that the caller actually asked for.
         kwargs = dict(common, text=style_prefix + chunk,
                       max_len=max(256, len(chunk) * 4))
-        han = _han_count(chunk)
-        if 0 < han <= 3:
-            target = 0.55 * han + 0.5
-            candidates = []
-            for k in range(3):
-                set_seed(seed + k * 7919)
-                wav = np.asarray(model.generate(**kwargs), dtype=np.float32).reshape(-1)
-                candidates.append((abs(len(wav) / sample_rate - target), wav))
-            return min(candidates, key=lambda item: item[0])[1]
         return np.asarray(model.generate(**kwargs), dtype=np.float32).reshape(-1)
 
     try:
@@ -95,6 +79,7 @@ def synthesize_job(model, job, set_seed, sample_rate, cfg):
             seed_context="voxcpm2",
             rate_profile=(cfg.get("target_cps", 5.8),
                           tuple(cfg.get("soft_cps", (4.2, 7.0)))),
+            seed_policy="voice",
         )
     except NarrationQualityError as error:
         atomic_json(report_path(output), {

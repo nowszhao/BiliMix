@@ -39,7 +39,7 @@ from core.tts_jobs import (
 )
 from pipeline.tts_direct import (
     DEFAULT_LANG, MAX_SYNC_TEXT_CHARS, MAX_TEXTS, SUPPORTED_LANGS, build_job_id,
-    get_job_dir, synthesize_texts, validate_lang, validate_texts,
+    get_job_dir, normalize_style, synthesize_texts, validate_lang, validate_texts,
 )
 from pipeline.dubbing_plan import file_sha256
 from pipeline.media_io import _probe_audio_duration
@@ -55,17 +55,11 @@ SYNC_REF_MAX_BYTES = 20 * 1024 * 1024
 SYNC_REF_MIN_SECONDS = 2.0
 SYNC_REF_MAX_SECONDS = 15.0
 SYNC_REF_EXTENSIONS = (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac")
-# 语气/节奏指令：只作为合成条件，不参与朗读与节奏度量
-SYNC_MAX_STYLE_CHARS = 40
 # 节奏档位：normal 原句；slow 整句变速；word 词间停顿 + 变速
 SYNC_PACE_MODES = ("normal", "slow", "word")
 SYNC_TEMPO_DEFAULT = 0.75
 SYNC_TEMPO_MIN = 0.60
 SYNC_TEMPO_MAX = 1.00
-_STYLE_SEPARATORS = str.maketrans({"，": " ", ",": " ", "。": " ", "；": " ",
-                                   ";": " ", "：": " ", ":": " ", "\n": " ",
-                                   "\r": " "})
-
 # ── 辅助 ────────────────────────────────────────────────────
 
 def _is_allowed_ref_path(path: str) -> bool:
@@ -448,16 +442,11 @@ def _store_ref_upload(stream) -> tuple:
 
 
 def _normalize_style(value) -> str:
-    """风格指令只保留描述性文字。
-
-    标点会被长句规划当作分句点，换行会破坏任务体，因此统一替换为空格；
-    指令本身不参与朗读，也不参与语速/停顿度量。
-    """
-    style = str(value or "").strip().translate(_STYLE_SEPARATORS)
-    style = " ".join(style.split())
-    if len(style) > SYNC_MAX_STYLE_CHARS:
-        raise _SyncError(f"style 最多 {SYNC_MAX_STYLE_CHARS} 字符", "invalid_style")
-    return style
+    """Normalize style and map validation errors to the sync API contract."""
+    try:
+        return normalize_style(value)
+    except ValueError as error:
+        raise _SyncError(str(error), "invalid_style")
 
 
 def _check_ref_duration(path: str) -> float:

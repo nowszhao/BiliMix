@@ -35,6 +35,24 @@ MAX_TEXTS = 200
 MAX_TEXT_CHARS = 5000
 # 同步接口单条上限：等待发生在一次 HTTP 请求内，长文本必然超时
 MAX_SYNC_TEXT_CHARS = 500
+# 语气/节奏指令上限：只作为模型条件前缀，不进入朗读正文
+STYLE_MAX_CHARS = 40
+_STYLE_SEPARATORS = str.maketrans({"，": " ", ",": " ", "。": " ", "；": " ",
+                                   ";": " ", "：": " ", ":": " ", "\n": " ",
+                                   "\r": " "})
+
+
+def normalize_style(value) -> str:
+    """Normalize a delivery instruction for VoxCPM2 ``(style)text`` input.
+
+    Punctuation is collapsed because it only serves as instruction wording;
+    callers validate the length and engine before passing it to workers.
+    """
+    style = str(value or "").strip().translate(_STYLE_SEPARATORS)
+    style = " ".join(style.split())
+    if len(style) > STYLE_MAX_CHARS:
+        raise ValueError(f"style 最多 {STYLE_MAX_CHARS} 字符")
+    return style
 
 
 PACE_MODES = ("normal", "slow", "word")

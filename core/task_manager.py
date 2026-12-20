@@ -114,6 +114,7 @@ def save_task_result_to_disk(result_dir: str, data: dict):
             "title",
             "created_at",
             "tts_reference_mode",
+            "tts_style",
             "_tts_reference_manifest",
             "_analysis_id",
             "_dub_manifest",
@@ -214,6 +215,7 @@ def _persist_task(task_id: str, snapshot=None):
                 "created_at": task.get("created_at", ""),
                 "keep_bgm": task.get("keep_bgm", False),
                 "tts_reference_mode": task.get("tts_reference_mode", "speaker"),
+                "tts_style": task.get("tts_style", ""),
                 "basename": (
                     (task.get("result") or {}).get("basename")
                     or task.get("_basename", "")
@@ -334,6 +336,7 @@ def restore_task_from_disk(task_id: str) -> dict:
         tts_reference_mode=saved.get(
             "tts_reference_mode", summary.get("tts_reference_mode", "speaker")
         ),
+        tts_style=saved.get("tts_style", summary.get("tts_style", "")),
         skip_confirmation=saved.get(
             "skip_confirmation", getattr(config, "SKIP_CONFIRMATION", True)
         ),

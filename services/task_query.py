@@ -224,6 +224,7 @@ def get_task_status(task_id):
         "message": task.get("message", ""),
         "process_mode": task.get("process_mode", "sentence_translate"),
         "tts_reference_mode": task.get("tts_reference_mode", "speaker"),
+        "tts_style": task.get("tts_style", ""),
     })
 
 
@@ -352,6 +353,7 @@ def get_task_result(task_id):
         "analysis_id": task.get("_analysis_id", ""),
         "reference_manifest": task.get("_reference_manifest", {}),
         "tts_reference_mode": task.get("tts_reference_mode", "speaker"),
+        "tts_style": task.get("tts_style", ""),
         "tts_reference_manifest": task.get("_tts_reference_manifest", {}),
         "dub_manifest": task.get("_dub_manifest"),
         "skip_confirmation": task.get("skip_confirmation", True),
