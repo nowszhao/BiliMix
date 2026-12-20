@@ -83,7 +83,7 @@ def server_ref(ref_wav):
 
 def _fake_synthesize(texts, ref_audio, job_id, lang="zh", cancel_check=None,
                      progress_cb=None, ref_text="", style="", cfg_value=None,
-                     pace="normal", tempo=1.0, allowed_langs=None):
+                     pace="normal", tempo=1.0, allowed_langs=None, voice_slots=None):
     job_dir = tts_direct.get_job_dir(job_id)
     os.makedirs(job_dir, exist_ok=True)
     outputs = []
@@ -291,7 +291,7 @@ class TestSyncSynthesis:
         assert calls == ["语气温柔", ""]
 
     def test_style_raises_guidance_strength(self, client, job_root, ref_wav, stubs):
-        """默认 cfg 2.0 下指令几乎无效；带 style 时必须提高到 STYLE_CFG_VALUE。"""
+        """默认 cfg 2.0 下指令几乎无效；带 style 时必须提高到 TTS_STYLE_CFG_VALUE。"""
         seen = []
         original = _fake_synthesize
 
@@ -302,7 +302,8 @@ class TestSyncSynthesis:
         stubs.setattr("services.tts_api.synthesize_texts", recording)
         _multipart(client, ref_wav, text="引导强度", style="语气温柔")
         _multipart(client, ref_wav, text="引导强度")
-        assert seen == [2.8, None]
+        assert seen == [pytest.approx(config.TTS_STYLE_CFG_VALUE), None]
+        assert config.TTS_STYLE_CFG_VALUE < 2.8, "引导强度需低于早期 2.8，避免把克隆音色带偏"
 
     def test_rejects_invalid_pace_and_tempo(self, client, job_root, ref_wav, stubs):
         response = _multipart(client, ref_wav, text="节奏", pace="bogus")
@@ -471,3 +472,60 @@ class TestWordAlignment:
         assert report["unit"] == "word"
         assert report["coverage"] == 1.0
         assert report["items"][1]["start"] == pytest.approx(0.3)
+
+
+def test_sync_requests_voice_candidates_for_voxcpm(client, job_root, ref_wav, stubs):
+    seen = {}
+    original = _fake_synthesize
+
+    def recording(texts, ref_audio, job_id, **kwargs):
+        seen.update(kwargs)
+        return original(texts, ref_audio, job_id, **kwargs)
+
+    stubs.setattr("services.tts_api.synthesize_texts", recording)
+    payload = _multipart(client, ref_wav, text="候选数量").get_json()
+    assert payload["voice_slots"] == config.TTS_SYNC_CANDIDATES
+    assert seen["voice_slots"] == config.TTS_SYNC_CANDIDATES
+
+
+def test_sync_candidate_count_changes_job_identity(client, job_root, ref_wav, stubs,
+                                                    monkeypatch):
+    monkeypatch.setattr(config, "TTS_SYNC_CANDIDATES", 2)
+    two = _multipart(client, ref_wav, text="候选身份").get_json()
+    monkeypatch.setattr(config, "TTS_SYNC_CANDIDATES", 3)
+    three = _multipart(client, ref_wav, text="候选身份").get_json()
+    assert two["job_id"] != three["job_id"], "候选数改变波形池，必须改变任务身份"
+    assert two["voice_slots"] == 2 and three["voice_slots"] == 3
+
+
+def test_sync_reports_voice_match_selection(client, job_root, ref_wav, stubs,
+                                            monkeypatch):
+    calls = []
+
+    def fake_select(output_path, reference_audio, min_similarity=None):
+        calls.append({"output_path": output_path, "reference": reference_audio,
+                      "min_similarity": min_similarity})
+        return {"applied": True, "selected_slot": 2, "primary_slot": 0,
+                "changed": True, "similarity": 0.77,
+                "min_similarity": min_similarity, "below_minimum": False,
+                "candidates": [{"slot": 2, "seed": 7, "similarity": 0.77}]}
+
+    monkeypatch.setattr("services.tts_api.voice_match.select_candidate", fake_select)
+    payload = _multipart(client, ref_wav, text="音色择优").get_json()
+    assert payload["status"] == "completed"
+    assert payload["voice_slots"] == config.TTS_SYNC_CANDIDATES
+    assert calls and calls[0]["min_similarity"] == config.TTS_VOICE_MATCH_MIN
+    assert os.path.isfile(calls[0]["reference"])
+    assert payload["voice_match"]["selected_slot"] == 2
+    assert payload["voice_match"]["changed"] is True
+    assert payload["voice_match"]["similarity"] == 0.77
+
+
+def test_sync_survives_voice_match_failure(client, job_root, ref_wav, stubs,
+                                           monkeypatch):
+    monkeypatch.setattr(
+        "services.tts_api.voice_match.select_candidate",
+        lambda *args, **kwargs: {"applied": False, "reason": "embedding_unavailable"})
+    payload = _multipart(client, ref_wav, text="择优不可用").get_json()
+    assert payload["status"] == "completed"
+    assert payload["voice_match"] is None, "音色模型不可用时保留语速候选，不报错"

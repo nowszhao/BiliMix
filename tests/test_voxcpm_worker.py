@@ -1,8 +1,10 @@
 """VoxCPM2 worker 单元测试：使用假模型，不加载权重、不依赖 GPU/MPS。"""
 import json
+import math
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from workers import voxcpm_worker
 
@@ -227,3 +229,81 @@ def test_main_end_to_end_with_fake_engine(monkeypatch, tmp_path, capsys):
         assert Path(job["output_path"]).is_file()
         report = json.loads(Path(job["output_path"] + ".quality.json").read_text(encoding="utf-8"))
         assert report["engine"] == "voxcpm2"
+
+
+def test_voice_policy_uses_reference_seed_pool_and_writes_candidates(tmp_path):
+    import hashlib
+
+    from pipeline.tts_narration import voice_seeds
+
+    model = _FakeModel(2.9)
+    job = _job(tmp_path, "今天我们要去公园放风筝玩得很开心啊")
+    seeds = []
+    cfg = {"model": "openbmb/VoxCPM2", "seed_policy": "voice", "voice_slots": 3}
+    voxcpm_worker.synthesize_job(model, job, seeds.append, 16000, cfg)
+
+    reference_hash = hashlib.sha256(b"fake-reference").hexdigest()
+    assert seeds == voice_seeds(reference_hash, "voxcpm2", 3), "候选必须来自参考音色种子池"
+    assert len(model.calls) == 3
+
+    report = json.loads(Path(job["output_path"] + ".quality.json").read_text(encoding="utf-8"))
+    assert report["seed_policy"] == "voice" and report["voice_slots"] == 3
+    assert len(report["chunks"][0]["candidates"]) == 3
+    assert [record["slot"] for record in report["candidates"]] == [0, 1, 2]
+    for record in report["candidates"]:
+        candidate = Path(record["path"])
+        assert candidate.name.startswith(Path(job["output_path"]).name + ".cand")
+        assert candidate.is_file()
+        assert record["audio_sha256"]
+    assert report["selected_candidate"]["slot"] == 0
+    assert report["selected_candidate"]["by"] == "rate"
+    assert Path(job["output_path"]).is_file()
+
+
+def test_voice_slots_one_keeps_single_take_without_candidate_files(tmp_path):
+    model = _FakeModel(2.9)
+    job = _job(tmp_path, "今天我们要去公园放风筝玩得很开心啊")
+    seeds = []
+    cfg = {"model": "openbmb/VoxCPM2", "seed_policy": "voice", "voice_slots": 1}
+    voxcpm_worker.synthesize_job(model, job, seeds.append, 16000, cfg)
+    assert len(model.calls) == 1
+    report = json.loads(Path(job["output_path"] + ".quality.json").read_text(encoding="utf-8"))
+    assert report["seed_policy"] == "voice"
+    assert "candidates" not in report, "单候选无需写候选文件，避免额外磁盘占用"
+    assert not list(Path(tmp_path).glob("*.cand*.wav"))
+
+
+def test_loudness_target_is_applied_and_reported(tmp_path):
+    import math
+
+    import soundfile as sf
+
+    model = _FakeModel(2.9)
+    job = _job(tmp_path, "今天我们要去公园放风筝玩得很开心啊")
+    cfg = {"model": "openbmb/VoxCPM2", "seed_policy": "voice", "voice_slots": 1,
+           "loudness_target": -16.0, "loudness_peak": -1.5}
+    voxcpm_worker.synthesize_job(model, job, lambda seed: None, 16000, cfg)
+
+    report = json.loads(Path(job["output_path"] + ".quality.json").read_text(encoding="utf-8"))
+    loudness = report["loudness"]
+    assert loudness["target_lufs"] == -16.0
+    assert loudness["output_lufs"] == pytest.approx(-16.0, abs=0.9)
+    assert loudness["output_peak_db"] <= -1.2
+    audio, rate = sf.read(job["output_path"], dtype="float32")
+    assert rate == 16000
+    assert 20 * math.log10(max(float(abs(audio).max()), 1e-9)) <= -1.2
+
+
+def test_loudness_failure_never_loses_the_take(tmp_path, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("ffmpeg exploded")
+
+    monkeypatch.setattr(voxcpm_worker, "normalize_loudness", boom)
+    model = _FakeModel(2.9)
+    job = _job(tmp_path, "今天我们要去公园放风筝玩得很开心啊")
+    cfg = {"model": "openbmb/VoxCPM2", "seed_policy": "voice", "voice_slots": 1,
+           "loudness_target": -16.0, "loudness_peak": -1.5}
+    voxcpm_worker.synthesize_job(model, job, lambda seed: None, 16000, cfg)
+    report = json.loads(Path(job["output_path"] + ".quality.json").read_text(encoding="utf-8"))
+    assert "ffmpeg exploded" in report["loudness"]["error"]
+    assert Path(job["output_path"]).is_file()

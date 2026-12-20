@@ -65,6 +65,12 @@ def _voxcpm_runtime():
         "inference_timesteps": getattr(config, "VOXCPM_INFERENCE_TIMESTEPS", 10),
         "target_cps": getattr(config, "VOXCPM_TARGET_CPS", 5.8),
         "soft_cps": list(getattr(config, "VOXCPM_SOFT_CPS", (4.2, 7.0))),
+        # Voice consistency: reference-bound seed pool instead of per-sentence
+        # seeds, candidate takes, and a common programme loudness.
+        "seed_policy": getattr(config, "VOXCPM_SEED_POLICY", "voice"),
+        "voice_slots": int(getattr(config, "VOXCPM_VOICE_SLOTS", 1)),
+        "loudness_target": getattr(config, "VOXCPM_LOUDNESS_LUFS", -16.0),
+        "loudness_peak": getattr(config, "VOXCPM_LOUDNESS_PEAK", -1.5),
     }
     return _Runtime(
         script, getattr(config, "VOXCPM_PYTHON", "") or sys.executable, env, options,
@@ -306,6 +312,7 @@ def synthesize_sentences_with_confucius_tts(
     style_map: dict = None,
     cfg_value: float = None,
     allowed_langs: list = None,
+    voice_slots: int = None,
 ) -> dict:
     """
     按参考模式和目标语种选择合成引擎。
@@ -331,6 +338,8 @@ def synthesize_sentences_with_confucius_tts(
             缺省不改变任何既有合成
         cfg_value: 覆盖本次批次的引导强度；None 表示沿用部署配置
         allowed_langs: 本次批次允许的语种；None 表示沿用中文限定（配音链路）
+        voice_slots: VoxCPM2 音色种子池的候选数覆盖；None 沿用部署配置。
+            候选多于 1 时 worker 会把每条合格候选写在产物旁供择优。
 
     Returns:
         dict: {segment_index: tts_wav_path} 映射
@@ -353,6 +362,11 @@ def synthesize_sentences_with_confucius_tts(
             progress_cb(total - group_total + current, total)
 
     runtime = _runtime()
+    if voice_slots is not None and runtime.cache_prefix == "voxcpm2":
+        # The candidate count changes the waveform pool and must take part in
+        # the cache identity, exactly like a cfg override.
+        runtime = replace(runtime, options={**runtime.options,
+                                            "voice_slots": int(voice_slots)})
     results = _synthesize_batch(
         runtime, segments, indices, translations, cache_dir, ref_audio_map,
         cancel_check, report_progress if progress_cb else None, task_id, lang,

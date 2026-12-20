@@ -19,6 +19,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.files import atomic_json
+from pipeline.tts_loudness import normalize_loudness
 from pipeline.tts_narration import (
     NarrationQualityError, cached_synthesis_valid, report_path,
     synthesize_narration, write_synthesis,
@@ -31,14 +32,73 @@ def _han_count(text):
     return len(HAN.findall(text))
 
 
-def synthesize_job(model, job, set_seed, sample_rate, cfg):
-    """Synthesize one complete utterance; short lines get multi-candidate screening.
+def _normalise(audio, sample_rate, target_lufs, peak_db):
+    """Apply target loudness; a level-matching failure must not lose the take."""
+    if target_lufs is None:
+        return audio, None
+    try:
+        return normalize_loudness(audio, sample_rate, float(target_lufs), float(peak_db))
+    except Exception as exc:  # pragma: no cover - defensive, covered in tts_loudness
+        print(f"[VoxCPM2] loudness normalisation skipped: {exc}",
+              file=sys.stderr, flush=True)
+        return audio, {"error": f"{type(exc).__name__}: {exc}"}
 
-    VoxCPM2 occasionally emits training-data leakage for 1-3 character lines
-    (e.g. a subscription slogan) which shows up as a far too long waveform.
-    For short lines we draw three candidates and keep the one whose duration
-    is closest to a natural short reply. This is an acoustic heuristic, not
-    pronunciation verification; ASR spot checks are still required.
+
+def _write_candidate_takes(output, prepared, report, sample_rate):
+    """Persist every valid candidate take next to the committed output.
+
+    The orchestration process re-ranks these takes by speaker similarity; the
+    provisional choice stays in ``output_path`` until it says otherwise.
+    """
+    import soundfile as sf
+
+    records = []
+    by_slot = {}
+    for take, audio, loudness in prepared:
+        path = f"{output}.cand{take['slot']}.wav"
+        sf.write(path, audio, sample_rate, subtype="PCM_16")
+        with open(path, "rb") as stream:
+            digest = hashlib.sha256(stream.read()).hexdigest()
+        record = {
+            "slot": take["slot"], "seed": take["seed"], "path": path,
+            "audio_sha256": digest,
+            "duration_seconds": round(len(audio) / sample_rate, 4),
+            "score": round(float(take["score"]), 4),
+            "warnings": list(take["warnings"]),
+            "loudness": loudness,
+        }
+        records.append(record)
+        by_slot[take["slot"]] = (record, audio, loudness)
+    selected = report.get("selected_candidate") or {}
+    slot = selected.get("slot")
+    if slot not in by_slot:
+        slot = records[0]["slot"]
+    record, audio, loudness = by_slot[slot]
+    report["candidates"] = records
+    report["selected_candidate"] = {
+        **selected, "slot": slot, "seed": record["seed"], "by": "rate",
+        "path": record["path"], "audio_sha256": record["audio_sha256"],
+    }
+    if loudness:
+        report["loudness"] = loudness
+    return audio
+
+
+def synthesize_job(model, job, set_seed, sample_rate, cfg):
+    """Synthesize one complete utterance.
+
+    Two independent mechanisms share this entry point:
+
+    * short lines (1-3 Han characters) draw three takes and keep the one whose
+      duration looks like a natural short reply, because VoxCPM2 occasionally
+      leaks training data (e.g. a subscription slogan) into these lines;
+    * ``seed_policy='voice'`` renders candidates from the reference-bound seed
+      pool (``voice_slots`` takes). Every valid take is written next to the
+      output so the caller can pick by speaker similarity; the provisional
+      choice here is still the one closest to the target speaking rate.
+
+    Each take is optionally normalised to ``loudness_target`` LUFS before it is
+    written, so program level does not depend on the decoder's random draw.
     """
     reference = job["ref_audio"]
     output = job["output_path"]
@@ -70,6 +130,11 @@ def synthesize_job(model, job, set_seed, sample_rate, cfg):
     # Optional inline delivery instruction, e.g. "语速稍快，语气兴奋".
     style = (job.get("style") or "").strip()
     style_prefix = f"({style})" if style else ""
+    seed_policy = job.get("seed_policy") or cfg.get("seed_policy") or "text"
+    voice_slots = int(job.get("voice_slots") or cfg.get("voice_slots") or 1)
+    collect_candidates = seed_policy == "voice" and voice_slots > 1
+    loudness_target = cfg.get("loudness_target")
+    loudness_peak = cfg.get("loudness_peak", -1.5)
 
     def generate(chunk, seed, limit):
         set_seed(seed)
@@ -90,17 +155,37 @@ def synthesize_job(model, job, set_seed, sample_rate, cfg):
         return np.asarray(model.generate(**kwargs), dtype=np.float32).reshape(-1)
 
     try:
-        audio, report = synthesize_narration(
+        result = synthesize_narration(
             text, lang, reference_hash, generate, sample_rate,
             seed_context="voxcpm2",
             rate_profile=(cfg.get("target_cps", 5.8),
                           tuple(cfg.get("soft_cps", (4.2, 7.0)))),
+            seed_policy=seed_policy, voice_slots=voice_slots,
+            return_candidates=collect_candidates,
         )
     except NarrationQualityError as error:
         atomic_json(report_path(output), {
             **error.report, "engine": "voxcpm2", "error": str(error),
         })
         raise
+    if collect_candidates:
+        audio, report, candidates = result
+    else:
+        audio, report = result
+        candidates = []
+    report = {**report, "seed_policy": seed_policy, "voice_slots": voice_slots}
+
+    if len(candidates) > 1:
+        prepared = []
+        for take in candidates:
+            take_audio, loudness = _normalise(
+                take["audio"], sample_rate, loudness_target, loudness_peak)
+            prepared.append((take, take_audio, loudness))
+        audio = _write_candidate_takes(output, prepared, report, sample_rate)
+    else:
+        audio, loudness = _normalise(audio, sample_rate, loudness_target, loudness_peak)
+        if loudness:
+            report["loudness"] = loudness
     write_synthesis(output, audio, sample_rate, {
         **report, "engine": "voxcpm2", "model": cfg.get("model", ""),
     })
@@ -125,6 +210,10 @@ def main():
         "inference_timesteps": task.get("inference_timesteps", 10),
         "target_cps": task.get("target_cps", 5.8),
         "soft_cps": task.get("soft_cps", [4.2, 7.0]),
+        "seed_policy": task.get("seed_policy", "text"),
+        "voice_slots": int(task.get("voice_slots", 1)),
+        "loudness_target": task.get("loudness_target"),
+        "loudness_peak": task.get("loudness_peak", -1.5),
     }
     t0 = time.time()
     model = VoxCPM.from_pretrained(

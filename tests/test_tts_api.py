@@ -84,7 +84,7 @@ def _wait_terminal(client, job_id, timeout=10.0):
 def _fake_synthesize(texts, ref_audio, job_id, lang=tts_direct.DEFAULT_LANG,
                      cancel_check=None, progress_cb=None, ref_text="", style="",
                      cfg_value=None, pace="normal", tempo=1.0,
-                     allowed_langs=None):
+                     allowed_langs=None, voice_slots=None):
     """桩：为每条文本写一个假 WAV，并按真实实现上报进度"""
     job_dir = tts_direct.get_job_dir(job_id)
     os.makedirs(job_dir, exist_ok=True)

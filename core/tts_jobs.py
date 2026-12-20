@@ -38,6 +38,8 @@ _PERSIST_FIELDS = (
     # 这样等待超时后仍能按 job_id 取回同一份结果。
     "mode", "ref_text", "include_words", "words", "words_error", "style",
     "style_applied", "style_warning", "pace", "tempo",
+    # 同步接口的音色候选数与说话人相似度择优结果
+    "voice_slots", "voice_match",
 )
 
 

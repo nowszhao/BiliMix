@@ -89,7 +89,7 @@ def _apply_tempo(path: str, tempo: float) -> str:
 def build_job_id(ref_audio: str, texts: list, lang: str, ref_text: str = "",
                  include_words: bool = False, style: str = "",
                  cfg_value: float = None, pace: str = "normal",
-                 tempo: float = 1.0) -> str:
+                 tempo: float = 1.0, voice_slots: int = None) -> str:
     """按参考路径、文本列表、语种、参考转写、风格指令和合成策略标识任务。
 
     可选能力只在开启时进入身份，未使用这些能力的既有任务 ID 保持不变。
@@ -119,6 +119,13 @@ def build_job_id(ref_audio: str, texts: list, lang: str, ref_text: str = "",
             getattr(config, "VOXCPM_PYTHON", ""),
             getattr(config, "VOXCPM_CFG_VALUE", 2.0),
             getattr(config, "VOXCPM_INFERENCE_TIMESTEPS", 10),
+            # Voice policy, candidate count and loudness change the waveform
+            # without touching the weights, so they belong to the job identity.
+            ["seed_policy", getattr(config, "VOXCPM_SEED_POLICY", "voice")],
+            ["voice_slots", int(voice_slots if voice_slots is not None
+                                else getattr(config, "VOXCPM_VOICE_SLOTS", 1))],
+            ["loudness", getattr(config, "VOXCPM_LOUDNESS_LUFS", -16.0),
+             getattr(config, "VOXCPM_LOUDNESS_PEAK", -1.5)],
         ])
     return "tts_" + canonical_hash(identity)[:12]
 
@@ -177,7 +184,8 @@ def synthesize_texts(texts: list, ref_audio: str, job_id: str,
                      lang: str = DEFAULT_LANG, cancel_check=None,
                      progress_cb=None, ref_text: str = "", style: str = "",
                      cfg_value: float = None, pace: str = "normal",
-                     tempo: float = 1.0, allowed_langs: list = None) -> list:
+                     tempo: float = 1.0, allowed_langs: list = None,
+                     voice_slots: int = None) -> list:
     """用一段参考音频合成多段文本，返回有序的产物列表。
 
     Args:
@@ -193,6 +201,7 @@ def synthesize_texts(texts: list, ref_audio: str, job_id: str,
         pace: normal/slow/word；word 在词或字之间插入停顿
         tempo: 合成后的变速倍率，1.0 表示不处理；0.75 表示慢 25%
         allowed_langs: 本次允许的语种；None 表示沿用 worker 的中文限定
+        voice_slots: VoxCPM2 音色种子池的候选数；None 沿用部署配置
 
     Returns:
         [{"index": int, "text": str, "output_path": str, "part_count": int}, ...]
@@ -236,6 +245,7 @@ def synthesize_texts(texts: list, ref_audio: str, job_id: str,
         style_map=style_map,
         cfg_value=cfg_value,
         allowed_langs=allowed_langs,
+        voice_slots=voice_slots,
     )
 
     outputs = []
