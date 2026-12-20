@@ -72,3 +72,9 @@ def test_voxcpm_job_identity_tracks_voice_policy_and_loudness(monkeypatch, tmp_p
     assert legacy != base, "种子策略改变波形，必须改变任务身份"
     monkeypatch.setattr(config, "VOXCPM_LOUDNESS_LUFS", None)
     assert tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1) != legacy
+    base = tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1)
+    monkeypatch.setattr(config, "TTS_STYLE_IDENTITY_FALLBACK", False)
+    assert tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1) != base
+    base = tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1)
+    monkeypatch.setattr(config, "TTS_VOICE_MATCH_MIN", 0.5)
+    assert tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1) != base

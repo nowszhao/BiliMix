@@ -126,6 +126,10 @@ def build_job_id(ref_audio: str, texts: list, lang: str, ref_text: str = "",
                                 else getattr(config, "VOXCPM_VOICE_SLOTS", 1))],
             ["loudness", getattr(config, "VOXCPM_LOUDNESS_LUFS", -16.0),
              getattr(config, "VOXCPM_LOUDNESS_PEAK", -1.5)],
+            # Which take is delivered (similarity threshold and the identity
+            # fallback for style) is part of the task result, not a detail.
+            ["voice_match", getattr(config, "TTS_VOICE_MATCH_MIN", 0.55),
+             bool(getattr(config, "TTS_STYLE_IDENTITY_FALLBACK", True))],
         ])
     return "tts_" + canonical_hash(identity)[:12]
 
