@@ -65,12 +65,6 @@ def _voxcpm_runtime():
         "inference_timesteps": getattr(config, "VOXCPM_INFERENCE_TIMESTEPS", 10),
         "target_cps": getattr(config, "VOXCPM_TARGET_CPS", 5.8),
         "soft_cps": list(getattr(config, "VOXCPM_SOFT_CPS", (4.2, 7.0))),
-        # Voice consistency: reference-bound seed pool instead of per-sentence
-        # seeds, candidate takes, and a common programme loudness.
-        "seed_policy": getattr(config, "VOXCPM_SEED_POLICY", "voice"),
-        "voice_slots": int(getattr(config, "VOXCPM_VOICE_SLOTS", 1)),
-        "loudness_target": getattr(config, "VOXCPM_LOUDNESS_LUFS", -16.0),
-        "loudness_peak": getattr(config, "VOXCPM_LOUDNESS_PEAK", -1.5),
     }
     return _Runtime(
         script, getattr(config, "VOXCPM_PYTHON", "") or sys.executable, env, options,
@@ -93,19 +87,6 @@ def _confucius_runtime():
     return _Runtime(script, config.CONFUCIUS4_TTS_PYTHON or sys.executable, env, options,
                     model_fingerprint(root, script, config_path), "confucius_tts",
                     config.CONFUCIUS4_TTS_NUM_WORKERS)
-
-
-def _with_cfg(runtime: _Runtime, cfg_value):
-    """Return a runtime with one generation parameter overridden.
-
-    Only the pending batch is affected: the dataclass copy leaves the shared
-    runtime untouched, and the overridden value enters the cache key because it
-    is part of `parameters`.
-    """
-    if cfg_value is None:
-        return runtime
-    options = {**runtime.options, "cfg_value": float(cfg_value)}
-    return replace(runtime, options=options)
 
 
 def _worker_task(options, jobs):
@@ -310,9 +291,7 @@ def synthesize_sentences_with_confucius_tts(
     reference_mode: str = "speaker",
     ref_text_map: dict = None,
     style_map: dict = None,
-    cfg_value: float = None,
     allowed_langs: list = None,
-    voice_slots: int = None,
 ) -> dict:
     """
     按参考模式和目标语种选择合成引擎。
@@ -336,10 +315,7 @@ def synthesize_sentences_with_confucius_tts(
             提供时引擎改用续写克隆（音色更贴），缺省只做参考音频克隆
         style_map: {segment_index: style} 语气/节奏指令；只由支持指令的引擎消费，
             缺省不改变任何既有合成
-        cfg_value: 覆盖本次批次的引导强度；None 表示沿用部署配置
         allowed_langs: 本次批次允许的语种；None 表示沿用中文限定（配音链路）
-        voice_slots: VoxCPM2 音色种子池的候选数覆盖；None 沿用部署配置。
-            候选多于 1 时 worker 会把每条合格候选写在产物旁供择优。
 
     Returns:
         dict: {segment_index: tts_wav_path} 映射
@@ -362,16 +338,10 @@ def synthesize_sentences_with_confucius_tts(
             progress_cb(total - group_total + current, total)
 
     runtime = _runtime()
-    if voice_slots is not None and runtime.cache_prefix == "voxcpm2":
-        # The candidate count changes the waveform pool and must take part in
-        # the cache identity, exactly like a cfg override.
-        runtime = replace(runtime, options={**runtime.options,
-                                            "voice_slots": int(voice_slots)})
     results = _synthesize_batch(
         runtime, segments, indices, translations, cache_dir, ref_audio_map,
         cancel_check, report_progress if progress_cb else None, task_id, lang,
-        seg_lang_map, reference_mode, ref_text_map, style_map, cfg_value,
-        allowed_langs,
+        seg_lang_map, reference_mode, ref_text_map, style_map, allowed_langs,
     )
     if progress_cb:
         progress_cb(total, total)
@@ -381,8 +351,7 @@ def synthesize_sentences_with_confucius_tts(
 def _synthesize_batch(runtime, segments, translated_indices, translations, cache_dir,
                       ref_audio_map, cancel_check, progress_cb, task_id, lang,
                       seg_lang_map, reference_mode, ref_text_map=None, style_map=None,
-                      cfg_value=None, allowed_langs=None):
-    runtime = _with_cfg(runtime, cfg_value)
+                      allowed_langs=None):
     if allowed_langs:
         # 仅同步接口会显式声明；配音链路不传，保持 worker 的中文限定
         runtime = replace(runtime, options={

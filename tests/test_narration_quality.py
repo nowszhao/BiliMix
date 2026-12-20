@@ -150,10 +150,11 @@ def test_narration_keeps_quotes_and_numeric_tokens_with_their_clause():
 
 @pytest.mark.parametrize('bad_audio', [np.zeros(24000), np.full(24000,np.nan), waveform(.2)])
 def test_unusable_synthesis_cannot_be_published(bad_audio):
-    from pipeline.tts_narration import MAX_ATTEMPTS, synthesize_narration, NarrationQualityError
+    from pipeline.tts_narration import synthesize_narration, NarrationQualityError
     with pytest.raises(NarrationQualityError) as error:
         synthesize_narration('这是一个需要完整朗读并且保持清楚节奏的中文句子。',
                             'zh','A',lambda *a:bad_audio,24000)
+    from pipeline.tts_narration import MAX_ATTEMPTS
     assert len(error.value.report['chunks'][0]['attempts']) == MAX_ATTEMPTS
 
 
@@ -188,10 +189,11 @@ def test_short_reply_duration_check_excludes_silence():
 
 
 def test_persistently_drawn_out_short_reply_is_rejected():
-    from pipeline.tts_narration import MAX_ATTEMPTS, synthesize_narration, NarrationQualityError
+    from pipeline.tts_narration import synthesize_narration, NarrationQualityError
     with pytest.raises(NarrationQualityError) as error:
         synthesize_narration('嗯。', 'zh', 'A', lambda *args: waveform(3), 24000)
     attempts = error.value.report['chunks'][0]['attempts']
+    from pipeline.tts_narration import MAX_ATTEMPTS
     assert len(attempts) == MAX_ATTEMPTS
     assert all('short_utterance_too_slow' in attempt['reasons'] for attempt in attempts)
 
@@ -300,7 +302,6 @@ def test_worker_from_foreign_cwd_reproducible_across_order_and_cache(tmp_path, f
 def test_dispatch_never_returns_partial_narration(tmp_path, monkeypatch, fake_engine, workers):
     from core import config
     from pipeline.step3_tts_confucius import synthesize_sentences_with_confucius_tts
-    monkeypatch.setattr(config, 'TTS_ENGINE', 'confucius-tts')
     monkeypatch.setattr(config, 'CONFUCIUS4_TTS_ROOT', str(fake_engine))
     monkeypatch.setattr(config, 'CONFUCIUS4_TTS_PYTHON', sys.executable)
     monkeypatch.setattr(config, 'CONFUCIUS4_TTS_NUM_WORKERS', workers)

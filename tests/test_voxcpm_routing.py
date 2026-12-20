@@ -29,10 +29,6 @@ def test_voxcpm_runtime_is_selected(monkeypatch):
     assert runtime.num_workers == 2
     assert runtime.options["model"] == "openbmb/VoxCPM2"
     assert runtime.options["device"] == "cpu"
-    assert runtime.options["seed_policy"] == "voice"
-    assert runtime.options["voice_slots"] == 1
-    assert runtime.options["loudness_target"] == config.VOXCPM_LOUDNESS_LUFS
-    assert runtime.options["loudness_peak"] == config.VOXCPM_LOUDNESS_PEAK
     assert runtime.env["BILIMIX_VOXCPM_MODEL"] == "openbmb/VoxCPM2"
 
 
@@ -56,25 +52,3 @@ def test_voxcpm_fingerprint_tracks_worker_and_model(tmp_path):
     second = voxcpm_model_fingerprint(worker, "openbmb/VoxCPM2")
     assert first != second
     assert first != voxcpm_model_fingerprint(worker, "another/model")
-
-
-def test_voxcpm_job_identity_tracks_voice_policy_and_loudness(monkeypatch, tmp_path):
-    ref = tmp_path / "ref.wav"
-    ref.write_bytes(b"reference-bytes")
-    monkeypatch.setattr(config, "TTS_ENGINE", "voxcpm")
-    monkeypatch.setattr(config, "VOXCPM_MODEL", "openbmb/VoxCPM2")
-    monkeypatch.setattr(config, "VOXCPM_PYTHON", sys.executable)
-    base = tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1)
-    more = tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=3)
-    assert base != more, "候选数改变种子池，必须改变任务身份"
-    monkeypatch.setattr(config, "VOXCPM_SEED_POLICY", "text")
-    legacy = tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1)
-    assert legacy != base, "种子策略改变波形，必须改变任务身份"
-    monkeypatch.setattr(config, "VOXCPM_LOUDNESS_LUFS", None)
-    assert tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1) != legacy
-    base = tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1)
-    monkeypatch.setattr(config, "TTS_STYLE_IDENTITY_FALLBACK", False)
-    assert tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1) != base
-    base = tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1)
-    monkeypatch.setattr(config, "TTS_VOICE_MATCH_MIN", 0.5)
-    assert tts_direct.build_job_id(str(ref), ["你好"], "zh", voice_slots=1) != base

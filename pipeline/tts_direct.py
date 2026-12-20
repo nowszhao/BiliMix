@@ -35,9 +35,6 @@ MAX_TEXTS = 200
 MAX_TEXT_CHARS = 5000
 # 同步接口单条上限：等待发生在一次 HTTP 请求内，长文本必然超时
 MAX_SYNC_TEXT_CHARS = 500
-# 语气指令的校验协议版本。引擎可能把指令当正文朗读，校验或引导强度策略变化时
-# 必须让旧的 style 任务失效；未使用 style 的任务身份不受影响。
-STYLE_PROTOCOL = 2
 
 
 PACE_MODES = ("normal", "slow", "word")
@@ -88,8 +85,7 @@ def _apply_tempo(path: str, tempo: float) -> str:
 
 def build_job_id(ref_audio: str, texts: list, lang: str, ref_text: str = "",
                  include_words: bool = False, style: str = "",
-                 cfg_value: float = None, pace: str = "normal",
-                 tempo: float = 1.0, voice_slots: int = None) -> str:
+                 pace: str = "normal", tempo: float = 1.0) -> str:
     """按参考路径、文本列表、语种、参考转写、风格指令和合成策略标识任务。
 
     可选能力只在开启时进入身份，未使用这些能力的既有任务 ID 保持不变。
@@ -101,10 +97,6 @@ def build_job_id(ref_audio: str, texts: list, lang: str, ref_text: str = "",
         identity.append(["include_words", True])
     if style:
         identity.append(["style", style])
-        identity.append(["style_protocol", STYLE_PROTOCOL])
-    if cfg_value is not None:
-        # 引导强度直接改变波形，必须进入身份，否则会复用另一个强度的结果
-        identity.append(["cfg_value", float(cfg_value)])
     if pace != "normal":
         identity.append(["pace", pace])
     if tempo is not None and abs(float(tempo) - 1.0) > 1e-3:
@@ -119,17 +111,6 @@ def build_job_id(ref_audio: str, texts: list, lang: str, ref_text: str = "",
             getattr(config, "VOXCPM_PYTHON", ""),
             getattr(config, "VOXCPM_CFG_VALUE", 2.0),
             getattr(config, "VOXCPM_INFERENCE_TIMESTEPS", 10),
-            # Voice policy, candidate count and loudness change the waveform
-            # without touching the weights, so they belong to the job identity.
-            ["seed_policy", getattr(config, "VOXCPM_SEED_POLICY", "voice")],
-            ["voice_slots", int(voice_slots if voice_slots is not None
-                                else getattr(config, "VOXCPM_VOICE_SLOTS", 1))],
-            ["loudness", getattr(config, "VOXCPM_LOUDNESS_LUFS", -16.0),
-             getattr(config, "VOXCPM_LOUDNESS_PEAK", -1.5)],
-            # Which take is delivered (similarity threshold and the identity
-            # fallback for style) is part of the task result, not a detail.
-            ["voice_match", getattr(config, "TTS_VOICE_MATCH_MIN", 0.55),
-             bool(getattr(config, "TTS_STYLE_IDENTITY_FALLBACK", True))],
         ])
     return "tts_" + canonical_hash(identity)[:12]
 
@@ -187,9 +168,8 @@ def _text_lang(text: str, lang: str) -> str:
 def synthesize_texts(texts: list, ref_audio: str, job_id: str,
                      lang: str = DEFAULT_LANG, cancel_check=None,
                      progress_cb=None, ref_text: str = "", style: str = "",
-                     cfg_value: float = None, pace: str = "normal",
-                     tempo: float = 1.0, allowed_langs: list = None,
-                     voice_slots: int = None) -> list:
+                     pace: str = "normal", tempo: float = 1.0,
+                     allowed_langs: list = None) -> list:
     """用一段参考音频合成多段文本，返回有序的产物列表。
 
     Args:
@@ -201,11 +181,9 @@ def synthesize_texts(texts: list, ref_audio: str, job_id: str,
         progress_cb: 进度回调 (current, total)，current 为已完成片段数
         ref_text: 参考音频的逐字转写；非空且引擎支持时启用续写克隆
         style: 语气/节奏指令；非空且引擎支持时进入合成条件，不影响度量文本
-        cfg_value: 覆盖本次合成的引导强度；None 沿用部署配置
         pace: normal/slow/word；word 在词或字之间插入停顿
         tempo: 合成后的变速倍率，1.0 表示不处理；0.75 表示慢 25%
         allowed_langs: 本次允许的语种；None 表示沿用 worker 的中文限定
-        voice_slots: VoxCPM2 音色种子池的候选数；None 沿用部署配置
 
     Returns:
         [{"index": int, "text": str, "output_path": str, "part_count": int}, ...]
@@ -247,9 +225,7 @@ def synthesize_texts(texts: list, ref_audio: str, job_id: str,
         seg_lang_map=seg_lang_map,
         ref_text_map=ref_text_map,
         style_map=style_map,
-        cfg_value=cfg_value,
         allowed_langs=allowed_langs,
-        voice_slots=voice_slots,
     )
 
     outputs = []

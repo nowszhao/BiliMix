@@ -104,24 +104,6 @@ VOXCPM_INFERENCE_TIMESTEPS = 10
 VOXCPM_NUM_WORKERS = 2             # 单进程约 9GB，30GB 内存最多 2 个
 VOXCPM_TARGET_CPS = 5.8            # 实测 VoxCPM2 中文语速
 VOXCPM_SOFT_CPS = (4.2, 7.0)
-# 音色一致性：voice = 种子池只绑定参考音频（同一音色所有句子共用稳定噪声位）；
-# text = 旧行为（种子随句子文本变化，每句都是独立采样，音色会漂）
-VOXCPM_SEED_POLICY = "voice"
-# 非同步链路（配音等）每句的候选数；同步接口用 TTS_SYNC_CANDIDATES 覆盖
-VOXCPM_VOICE_SLOTS = 1
-# 未显式提供 ref_text 且未用 style 时，自动转写参考音频一次并缓存，走
-# “参考音频 + 逐字转写”的续写克隆（跨句、跨语种音色比仅参考克隆更稳）
-VOXCPM_AUTO_REF_TEXT = True
-# 输出响度归一（EBU R128 综合响度 LUFS / 真峰值 dBTP）；LUFS=None 关闭
-VOXCPM_LOUDNESS_LUFS = -16.0
-VOXCPM_LOUDNESS_PEAK = -1.5
-# 同步接口：同一次请求生成多颗候选，按说话人相似度挑最像参考的一条
-TTS_SYNC_CANDIDATES = 3
-TTS_VOICE_MATCH_MIN = 0.55
-# 带 style 的候选都没有达到上面的相似度阈值时，自动丢弃指令重新合成（更保音色）
-TTS_STYLE_IDENTITY_FALLBACK = True
-# 带 style 指令时抬高的 CFG 引导强度（默认 2.0 下指令几乎无效）
-TTS_STYLE_CFG_VALUE = 2.4
 
 # --- Confucius4-TTS-CPU 配置（零样本多语言 TTS） ---
 # Confucius4-TTS-CPU 项目根目录路径

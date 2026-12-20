@@ -37,10 +37,7 @@ def voxcpm_model_fingerprint(worker, model_ref, *, metadata_only=False):
     also contributes its weight files so a model swap invalidates the cache.
     """
     worker = Path(worker)
-    # Loudness normalisation and the narration policy both change the
-    # waveform, so their code takes part in the engine identity.
-    files = [worker, Path(__file__).with_name("tts_narration.py"),
-             Path(__file__).with_name("tts_loudness.py")]
+    files = [worker, Path(__file__).with_name("tts_narration.py")]
     root = Path(os.path.expanduser(str(model_ref)))
     if root.is_dir():
         for pattern in ("*.safetensors", "*.pt", "*.pth", "config.json"):

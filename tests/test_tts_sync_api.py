@@ -82,8 +82,8 @@ def server_ref(ref_wav):
 
 
 def _fake_synthesize(texts, ref_audio, job_id, lang="zh", cancel_check=None,
-                     progress_cb=None, ref_text="", style="", cfg_value=None,
-                     pace="normal", tempo=1.0, allowed_langs=None, voice_slots=None):
+                     progress_cb=None, ref_text="", style="", pace="normal",
+                     tempo=1.0, allowed_langs=None):
     job_dir = tts_direct.get_job_dir(job_id)
     os.makedirs(job_dir, exist_ok=True)
     outputs = []
@@ -112,9 +112,6 @@ def stubs(monkeypatch):
     monkeypatch.setattr(config, "TTS_ENGINE", "voxcpm")
     monkeypatch.setattr("services.tts_api.synthesize_texts", _fake_synthesize)
     monkeypatch.setattr(tts_words, "analyze_words", _fake_analyze_words)
-    # 自动参考转写默认关闭于测试：需要的用例自行替换为可控桩
-    monkeypatch.setattr("services.tts_api.reference_transcript",
-                        lambda path, sha=None: ("", "unavailable"))
     return monkeypatch
 
 
@@ -226,87 +223,25 @@ class TestSyncSynthesis:
         assert plain["style"] is None
         assert plain["job_id"] != payload["job_id"], "风格指令必须改变任务身份"
 
-    def test_style_falls_back_when_instruction_is_read_aloud(self, client, job_root,
-                                                             ref_wav, stubs):
-        """引擎把指令当正文念出时必须丢弃该音频，改用无指令重合成。"""
+    def test_style_is_passed_straight_to_the_model(self, client, job_root,
+                                                   ref_wav, stubs):
+        """只把指令交给合成器：不额外回读、不改引导强度、不自动回退。"""
         calls = []
         original = _fake_synthesize
 
         def recording(texts, ref_audio, job_id, **kwargs):
-            calls.append(kwargs.get("style", ""))
+            calls.append(kwargs)
             return original(texts, ref_audio, job_id, **kwargs)
 
         stubs.setattr("services.tts_api.synthesize_texts", recording)
-        stubs.setattr(
-            tts_words, "analyze_words",
-            lambda audio_path, text, language="zh", work_dir=None: {
-                "version": 1, "unit": "char", "source": "asr_align",
-                "language": language, "text": text,
-                "asr_text": "语气亲切语速适中" + text,
-                "coverage": 1.0, "items": [], "warnings": [], "duration": 1.0})
-
-        payload = _multipart(client, ref_wav, text="一格格英语每天一句。",
-                             style="语气亲切 语速适中").get_json()
+        payload = _multipart(client, ref_wav, text="语气测试",
+                             style="语速稍快，语气兴奋。").get_json()
         assert payload["status"] == "completed"
-        assert payload["style_applied"] is False
-        assert payload["style_warning"] == "instruction_spoken_by_engine"
-        assert calls == ["语气亲切 语速适中", ""], "失败后必须无指令重合成"
-        assert payload["audio"]["url"].endswith("speech.wav")
-
-    def test_fallback_recomputes_words_from_clean_audio(self, client, job_root,
-                                                        ref_wav, stubs):
-        """回退后逐词必须来自重合成后的音频，不能沿用被污染的识别结果。"""
-        seen = []
-
-        def staged(audio_path, text, language="zh", work_dir=None):
-            seen.append(audio_path)
-            asr = ("语气亲切" if len(seen) == 1 else "") + text
-            return {"version": 1, "unit": "char", "source": "asr_align",
-                    "language": language, "text": text, "asr_text": asr,
-                    "coverage": 1.0, "items": [], "warnings": [], "duration": 1.0}
-
-        stubs.setattr(tts_words, "analyze_words", staged)
-        payload = _multipart(client, ref_wav, text="逐词回退", style="语气亲切",
-                             include_words="true").get_json()
-        assert payload["style_applied"] is False
-        assert payload["words"]["asr_text"] == "逐词回退"
-        assert len(seen) == 2, "回退后必须重新回读"
-
-    def test_style_falls_back_when_verification_unavailable(self, client, job_root,
-                                                            ref_wav, stubs):
-        calls = []
-        original = _fake_synthesize
-
-        def recording(texts, ref_audio, job_id, **kwargs):
-            calls.append(kwargs.get("style", ""))
-            return original(texts, ref_audio, job_id, **kwargs)
-
-        def broken(*args, **kwargs):
-            raise RuntimeError("whisperx missing")
-
-        stubs.setattr("services.tts_api.synthesize_texts", recording)
-        stubs.setattr(tts_words, "analyze_words", broken)
-
-        payload = _multipart(client, ref_wav, text="校验不可用",
-                             style="语气温柔").get_json()
-        assert payload["style_applied"] is False
-        assert payload["style_warning"] == "verification_unavailable"
-        assert calls == ["语气温柔", ""]
-
-    def test_style_raises_guidance_strength(self, client, job_root, ref_wav, stubs):
-        """默认 cfg 2.0 下指令几乎无效；带 style 时必须提高到 TTS_STYLE_CFG_VALUE。"""
-        seen = []
-        original = _fake_synthesize
-
-        def recording(texts, ref_audio, job_id, **kwargs):
-            seen.append(kwargs.get("cfg_value"))
-            return original(texts, ref_audio, job_id, **kwargs)
-
-        stubs.setattr("services.tts_api.synthesize_texts", recording)
-        _multipart(client, ref_wav, text="引导强度", style="语气温柔")
-        _multipart(client, ref_wav, text="引导强度")
-        assert seen == [pytest.approx(config.TTS_STYLE_CFG_VALUE), None]
-        assert config.TTS_STYLE_CFG_VALUE < 2.8, "引导强度需低于早期 2.8，避免把克隆音色带偏"
+        assert payload["style"] == "语速稍快 语气兴奋"
+        assert payload["style_applied"] is True
+        assert payload["style_warning"] is None
+        assert calls[0]["style"] == "语速稍快 语气兴奋"
+        assert "cfg_value" not in calls[0]
 
     def test_rejects_invalid_pace_and_tempo(self, client, job_root, ref_wav, stubs):
         response = _multipart(client, ref_wav, text="节奏", pace="bogus")
@@ -451,23 +386,6 @@ class TestWordAlignment:
         assert "asr_empty" in report["warnings"]
         assert all(item["start"] is None for item in report["items"])
 
-    def test_instruction_spoken_detects_read_aloud_control(self):
-        style = "语气亲切 语速适中"
-        leaked = "语气亲切语速适中一格格英语每天一句"
-        assert tts_words.instruction_spoken(leaked, style) is True
-        assert tts_words.instruction_spoken("一格格英语每天一句", style) is False
-        assert tts_words.instruction_spoken("anything", "") is False
-
-    def test_guidance_override_keeps_shared_runtime_intact(self):
-        from pipeline.step3_tts_confucius import _Runtime, _with_cfg
-
-        runtime = _Runtime("script", "python", {}, {"cfg_value": 2.0, "model": "m"},
-                           "model-id", "voxcpm2", 1)
-        boosted = _with_cfg(runtime, 2.8)
-        assert boosted.options["cfg_value"] == 2.8
-        assert runtime.options["cfg_value"] == 2.0, "共享运行时不得被修改"
-        assert _with_cfg(runtime, None) is runtime
-
     def test_word_unit_for_english(self):
         tokens = [{"text": "hello", "start": 0.0, "end": 0.3},
                   {"text": "world", "start": 0.3, "end": 0.6}]
@@ -475,204 +393,3 @@ class TestWordAlignment:
         assert report["unit"] == "word"
         assert report["coverage"] == 1.0
         assert report["items"][1]["start"] == pytest.approx(0.3)
-
-
-def test_sync_requests_voice_candidates_for_voxcpm(client, job_root, ref_wav, stubs):
-    seen = {}
-    original = _fake_synthesize
-
-    def recording(texts, ref_audio, job_id, **kwargs):
-        seen.update(kwargs)
-        return original(texts, ref_audio, job_id, **kwargs)
-
-    stubs.setattr("services.tts_api.synthesize_texts", recording)
-    payload = _multipart(client, ref_wav, text="候选数量").get_json()
-    assert payload["voice_slots"] == config.TTS_SYNC_CANDIDATES
-    assert seen["voice_slots"] == config.TTS_SYNC_CANDIDATES
-
-
-def test_sync_candidate_count_changes_job_identity(client, job_root, ref_wav, stubs,
-                                                    monkeypatch):
-    monkeypatch.setattr(config, "TTS_SYNC_CANDIDATES", 2)
-    two = _multipart(client, ref_wav, text="候选身份").get_json()
-    monkeypatch.setattr(config, "TTS_SYNC_CANDIDATES", 3)
-    three = _multipart(client, ref_wav, text="候选身份").get_json()
-    assert two["job_id"] != three["job_id"], "候选数改变波形池，必须改变任务身份"
-    assert two["voice_slots"] == 2 and three["voice_slots"] == 3
-
-
-def test_sync_reports_voice_match_selection(client, job_root, ref_wav, stubs,
-                                            monkeypatch):
-    calls = []
-
-    def fake_select(output_path, reference_audio, min_similarity=None):
-        calls.append({"output_path": output_path, "reference": reference_audio,
-                      "min_similarity": min_similarity})
-        return {"applied": True, "selected_slot": 2, "primary_slot": 0,
-                "changed": True, "similarity": 0.77,
-                "min_similarity": min_similarity, "below_minimum": False,
-                "candidates": [{"slot": 2, "seed": 7, "similarity": 0.77}]}
-
-    monkeypatch.setattr("services.tts_api.voice_match.select_candidate", fake_select)
-    payload = _multipart(client, ref_wav, text="音色择优").get_json()
-    assert payload["status"] == "completed"
-    assert payload["voice_slots"] == config.TTS_SYNC_CANDIDATES
-    assert calls and calls[0]["min_similarity"] == config.TTS_VOICE_MATCH_MIN
-    assert os.path.isfile(calls[0]["reference"])
-    assert payload["voice_match"]["selected_slot"] == 2
-    assert payload["voice_match"]["changed"] is True
-    assert payload["voice_match"]["similarity"] == 0.77
-
-
-def test_sync_survives_voice_match_failure(client, job_root, ref_wav, stubs,
-                                           monkeypatch):
-    monkeypatch.setattr(
-        "services.tts_api.voice_match.select_candidate",
-        lambda *args, **kwargs: {"applied": False, "reason": "embedding_unavailable"})
-    payload = _multipart(client, ref_wav, text="择优不可用").get_json()
-    assert payload["status"] == "completed"
-    assert payload["voice_match"] is None, "音色模型不可用时保留语速候选，不报错"
-
-
-def test_style_falls_back_when_voice_identity_is_below_threshold(
-        client, job_root, ref_wav, stubs, monkeypatch):
-    """候选都没达到说话人相似度阈值时，丢弃语气指令重新合成，避免“换人”。"""
-    calls = []
-    original = _fake_synthesize
-
-    def recording(texts, ref_audio, job_id, **kwargs):
-        calls.append(kwargs.get("style", ""))
-        return original(texts, ref_audio, job_id, **kwargs)
-
-    stubs.setattr("services.tts_api.synthesize_texts", recording)
-    state = {"count": 0}
-
-    def staged_select(output_path, reference_audio, min_similarity=None):
-        state["count"] += 1
-        if state["count"] == 1:
-            return {"applied": True, "selected_slot": 1, "primary_slot": 0,
-                    "changed": True, "similarity": 0.42, "below_minimum": True,
-                    "min_similarity": min_similarity,
-                    "candidates": [{"slot": 1, "seed": 2, "similarity": 0.42}]}
-        return {"applied": True, "selected_slot": 0, "primary_slot": 0,
-                "changed": False, "similarity": 0.71, "below_minimum": False,
-                "min_similarity": min_similarity,
-                "candidates": [{"slot": 0, "seed": 1, "similarity": 0.71}]}
-
-    monkeypatch.setattr("services.tts_api.voice_match.select_candidate", staged_select)
-    payload = _multipart(client, ref_wav, text="音色回退", style="语气温柔").get_json()
-    assert payload["status"] == "completed"
-    assert payload["style_applied"] is False
-    assert payload["style_warning"] == "voice_identity_fallback"
-    assert calls == ["语气温柔", ""], "音色不达标必须无指令重合成"
-    assert payload["voice_match"]["similarity"] == 0.71
-    assert payload["voice_match"]["below_minimum"] is False
-
-
-def test_style_fallback_can_be_disabled(client, job_root, ref_wav, stubs,
-                                        monkeypatch):
-    calls = []
-    original = _fake_synthesize
-
-    def recording(texts, ref_audio, job_id, **kwargs):
-        calls.append(kwargs.get("style", ""))
-        return original(texts, ref_audio, job_id, **kwargs)
-
-    stubs.setattr("services.tts_api.synthesize_texts", recording)
-    monkeypatch.setattr(config, "TTS_STYLE_IDENTITY_FALLBACK", False)
-    monkeypatch.setattr(
-        "services.tts_api.voice_match.select_candidate",
-        lambda *args, **kwargs: {"applied": True, "selected_slot": 1, "primary_slot": 0,
-                                 "changed": True, "similarity": 0.42,
-                                 "below_minimum": True, "candidates": []})
-    payload = _multipart(client, ref_wav, text="保留语气", style="语气温柔").get_json()
-    assert payload["status"] == "completed"
-    assert payload["style_applied"] is True
-    assert calls == ["语气温柔"]
-
-
-def test_auto_reference_transcript_enables_continuation_clone(
-        client, job_root, ref_wav, stubs, monkeypatch):
-    calls = []
-
-    def fake_transcript(path, sha=None):
-        calls.append((path, sha))
-        return "这是参考音频的逐字转写。", "transcribed"
-
-    monkeypatch.setattr("services.tts_api.reference_transcript", fake_transcript)
-    seen = {}
-    original = _fake_synthesize
-
-    def recording(texts, ref_audio, job_id, **kwargs):
-        seen.update(kwargs)
-        return original(texts, ref_audio, job_id, **kwargs)
-
-    stubs.setattr("services.tts_api.synthesize_texts", recording)
-    payload = _multipart(client, ref_wav, text="续写克隆默认路径").get_json()
-    assert payload["status"] == "completed"
-    assert payload["reference"]["clone_mode"] == "prompt+reference"
-    assert payload["reference"]["transcript_source"] == "transcribed"
-    assert seen["ref_text"] == "这是参考音频的逐字转写。"
-    assert calls and calls[0][1], "自动转写应带参考音频哈希以复用缓存"
-
-
-def test_explicit_ref_text_skips_transcription(client, job_root, ref_wav, stubs,
-                                               monkeypatch):
-    def must_not_call(*args, **kwargs):
-        raise AssertionError("显式提供 ref_text 时不应触发自动转写")
-
-    monkeypatch.setattr("services.tts_api.reference_transcript", must_not_call)
-    seen = {}
-    original = _fake_synthesize
-
-    def recording(texts, ref_audio, job_id, **kwargs):
-        seen.update(kwargs)
-        return original(texts, ref_audio, job_id, **kwargs)
-
-    stubs.setattr("services.tts_api.synthesize_texts", recording)
-    payload = _multipart(client, ref_wav, text="显式转写",
-                         ref_text="现成的参考转写").get_json()
-    assert payload["reference"]["clone_mode"] == "prompt+reference"
-    assert payload["reference"]["transcript_source"] == "request"
-    assert seen["ref_text"] == "现成的参考转写"
-
-
-def test_style_requests_keep_reference_only_clone(client, job_root, ref_wav,
-                                                  stubs, monkeypatch):
-    def must_not_call(*args, **kwargs):
-        raise AssertionError("带 style 的请求不应自动转写（续写克隆忽略指令）")
-
-    monkeypatch.setattr("services.tts_api.reference_transcript", must_not_call)
-    seen = {}
-    original = _fake_synthesize
-
-    def recording(texts, ref_audio, job_id, **kwargs):
-        seen.update(kwargs)
-        return original(texts, ref_audio, job_id, **kwargs)
-
-    stubs.setattr("services.tts_api.synthesize_texts", recording)
-    payload = _multipart(client, ref_wav, text="带语气", style="语气温柔").get_json()
-    assert payload["status"] == "completed"
-    assert payload["reference"]["clone_mode"] == "reference"
-    assert payload["reference"]["transcript_source"] is None
-    assert seen["ref_text"] == ""
-
-
-def test_unavailable_transcript_falls_back_to_reference_clone(
-        client, job_root, ref_wav, stubs):
-    payload = _multipart(client, ref_wav, text="转写不可用回退").get_json()
-    assert payload["status"] == "completed"
-    assert payload["reference"]["clone_mode"] == "reference"
-    assert payload["reference"]["transcript_source"] == "unavailable"
-
-
-def test_auto_reference_transcript_can_be_disabled(client, job_root, ref_wav,
-                                                    stubs, monkeypatch):
-    def must_not_call(*args, **kwargs):
-        raise AssertionError("自动转写开关关闭时不应转写")
-
-    monkeypatch.setattr(config, "VOXCPM_AUTO_REF_TEXT", False)
-    monkeypatch.setattr("services.tts_api.reference_transcript", must_not_call)
-    payload = _multipart(client, ref_wav, text="关闭自动转写").get_json()
-    assert payload["reference"]["clone_mode"] == "reference"
-    assert payload["reference"]["transcript_source"] is None

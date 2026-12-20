@@ -43,9 +43,6 @@ from pipeline.tts_direct import (
 )
 from pipeline.dubbing_plan import file_sha256
 from pipeline.media_io import _probe_audio_duration
-from pipeline.tts_words import instruction_spoken
-from pipeline.ref_transcript import reference_transcript
-from pipeline import voice_match
 from core.processes import _kill_task_subprocesses
 
 tts_bp = Blueprint('tts', __name__, url_prefix='/api/tts')
@@ -60,28 +57,11 @@ SYNC_REF_MAX_SECONDS = 15.0
 SYNC_REF_EXTENSIONS = (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac")
 # 语气/节奏指令：只作为合成条件，不参与朗读与节奏度量
 SYNC_MAX_STYLE_CHARS = 40
-# 指令遵循依赖引导强度：默认 cfg 2.0 下几乎听不出差异；但引导越高越容易把
-# 克隆音色带偏，所以只抬到 config.TTS_STYLE_CFG_VALUE（默认 2.4）并在同步
-# 接口用音色候选筛掉跑偏的候选。
-SYNC_VOICE_SLOT_LIMIT = 4
 # 节奏档位：normal 原句；slow 整句变速；word 词间停顿 + 变速
 SYNC_PACE_MODES = ("normal", "slow", "word")
 SYNC_TEMPO_DEFAULT = 0.75
 SYNC_TEMPO_MIN = 0.60
 SYNC_TEMPO_MAX = 1.00
-def _style_cfg_value() -> float:
-    """带 style 指令时抬高的引导强度；None 表示沿用默认 2.0。"""
-    return float(getattr(config, "TTS_STYLE_CFG_VALUE", 2.4))
-
-
-def _sync_voice_slots():
-    """同步接口的候选数：按说话人相似度择优；非 VoxCPM2 后端无候选。"""
-    if getattr(config, "TTS_ENGINE", "confucius-tts") != "voxcpm":
-        return None
-    return max(1, min(SYNC_VOICE_SLOT_LIMIT,
-                      int(getattr(config, "TTS_SYNC_CANDIDATES", 3))))
-
-
 _STYLE_SEPARATORS = str.maketrans({"，": " ", ",": " ", "。": " ", "；": " ",
                                    ";": " ", "：": " ", ":": " ", "\n": " ",
                                    "\r": " "})
@@ -242,50 +222,6 @@ def _analyze_output(job_id: str, output: dict, lang: str) -> dict:
                 "path": "", "url": "", "items": [], "warnings": []}
 
 
-def _apply_reference_transcript(parsed):
-    """未给 ref_text 且未用 style 时，自动转写参考音频一次并缓存。
-
-    这会让 VoxCPM2 走“参考音频 + 逐字转写”的续写克隆（终极克隆），跨句、跨语种
-    音色都比仅参考克隆更稳。带 style 的请求不启用：续写克隆会忽略语气指令，
-    这类请求继续走“仅参考克隆 + 候选音色回退”的链路。
-    """
-    source = "request" if parsed.get("ref_text") else None
-    if (not parsed.get("ref_text") and not parsed.get("style")
-            and getattr(config, "TTS_ENGINE", "") == "voxcpm"
-            and bool(getattr(config, "VOXCPM_AUTO_REF_TEXT", True))):
-        text, origin = reference_transcript(parsed["ref_audio"], parsed.get("ref_sha256"))
-        source = origin
-        if text:
-            parsed["ref_text"] = text
-    parsed["ref_text_source"] = source
-    return parsed
-
-
-def _below_voice_minimum(matches):
-    """择优后的最佳候选仍未达到说话人相似度阈值。"""
-    return any(match.get("applied") and match.get("below_minimum")
-               for match in matches or [])
-
-
-def _select_voice_takes(outputs, ref_audio):
-    """按说话人相似度在候选里挑最像参考的一条。
-
-    模型不可用或没有候选时保留语速候选；这里的任何问题都不能让合成失败。
-    """
-    if getattr(config, "TTS_ENGINE", "") != "voxcpm":
-        return outputs, []
-    minimum = float(getattr(config, "TTS_VOICE_MATCH_MIN", 0.55))
-    matches = []
-    for output in outputs or []:
-        path = output.get("output_path", "")
-        if not path or not os.path.isfile(path):
-            continue
-        summary = voice_match.select_candidate(path, ref_audio, min_similarity=minimum)
-        if summary.get("applied"):
-            matches.append({"index": output.get("index", 0), **summary})
-    return outputs, matches
-
-
 def _run_job(job_id: str):
     """后台线程：排队 -> 合成 -> 可选逐词回读 -> 写回终态"""
     job = get_job(job_id)
@@ -317,72 +253,29 @@ def _run_job(job_id: str):
             update_job(job_id, progress=max(1, pct),
                        message=f"合成中 ({current}/{current_total})")
 
-        takes = {"matches": []}
-
-        def _synthesize(current_style):
-            result = synthesize_texts(
-                texts, ref_audio, job_id, lang=lang,
-                cancel_check=lambda: is_cancelled(job_id),
-                progress_cb=_progress,
-                ref_text=ref_text,
-                style=current_style,
-                # 带指令时提高引导强度，否则指令几乎不改变韵律
-                cfg_value=_style_cfg_value() if current_style else None,
-                pace=pace,
-                tempo=tempo,
-                # 同步接口显式放开中英；配音任务不携带这个字段
-                allowed_langs=["zh", "en"] if job.get("mode") == "sync" else None,
-                voice_slots=job.get("voice_slots"),
-            )
-            # 多候选时按说话人相似度重选一条（写回缓存产物后再 pin 成 speech.wav）。
-            # 每次都覆盖：指令回退重合成后不能残留上一次候选的结论。
-            result, matches = _select_voice_takes(result, ref_audio)
-            takes["matches"] = matches
-            update_job(job_id, voice_match=matches)
-            if job.get("mode") == "sync":
-                result = _pin_sync_audio(job_id, result)
-            return result
-
-        outputs = _synthesize(style)
-
-        # VoxCPM2 的 `(指令)正文` 是软条件：同一条指令可能被当正文念出来。
-        # 因此带指令时先回读校验，发现被朗读就丢弃该音频并改用无指令重合成，
-        # 宁可少一层语气，也不交付把指令读进正文的结果。
-        style_applied, style_warning = bool(style), ""
-        verified = None
-        if style:
-            update_job(job_id, progress=99, message="正在校验语气指令...")
-            verified = _analyze_output(job_id, outputs[0], lang)
-            if verified.get("error"):
-                style_warning = "verification_unavailable"
-            elif instruction_spoken(verified.get("asr_text", ""), style):
-                style_warning = "instruction_spoken_by_engine"
-            if style_warning:
-                print(f"[TTS] 语气指令未被引擎正确消费（{style_warning}），"
-                      f"回退为无指令合成 {job_id}")
-                verified = None
-                style_applied = False
-                outputs = _synthesize("")
-            elif (style_applied and _below_voice_minimum(takes["matches"])
-                    and bool(getattr(config, "TTS_STYLE_IDENTITY_FALLBACK", True))):
-                # 指令把音色带偏到阈值以下：宁可少一层语气，也不交付“换了个人”的声音
-                style_warning = "voice_identity_fallback"
-                print(f"[TTS] 风格指令使音色相似度低于阈值，回退为无指令合成 {job_id}")
-                verified = None
-                style_applied = False
-                outputs = _synthesize("")
+        # 只做一件事：把（指令 + 正文）交给模型，用参考音频克隆音色。
+        result = synthesize_texts(
+            texts, ref_audio, job_id, lang=lang,
+            cancel_check=lambda: is_cancelled(job_id),
+            progress_cb=_progress,
+            ref_text=ref_text,
+            style=style,
+            pace=pace,
+            tempo=tempo,
+            # 同步接口显式放开中英；配音任务不携带这个字段
+            allowed_langs=["zh", "en"] if job.get("mode") == "sync" else None,
+        )
+        if job.get("mode") == "sync":
+            result = _pin_sync_audio(job_id, result)
+        outputs = result
 
         words, words_error = [], ""
         if include_words:
             update_job(job_id, progress=99, message="合成完成，正在生成逐词转录...")
-            if verified is not None and len(outputs) == 1:
-                words = [verified]
-            else:
-                for output in outputs:
-                    if is_cancelled(job_id):
-                        raise InterruptedError("任务已被用户终止")
-                    words.append(_analyze_output(job_id, output, lang))
-            verified = None
+            for output in outputs:
+                if is_cancelled(job_id):
+                    raise InterruptedError("任务已被用户终止")
+                words.append(_analyze_output(job_id, output, lang))
             failures = [item["error"] for item in words if item.get("error")]
             if failures:
                 words_error = failures[0]
@@ -397,13 +290,13 @@ def _run_job(job_id: str):
             error="",
             words=words,
             words_error=words_error,
-            style_applied=style_applied,
-            style_warning=style_warning,
+            style_applied=bool(style),
+            style_warning="",
         )
         update_job(job_id, **completion)
         print(f"[TTS] 任务完成 {job_id}: {len(outputs)} 条"
               f"{'（含逐词转录）' if include_words else ''}"
-              f"{'' if not style else '，style_applied=' + str(style_applied)}")
+              f"{'' if not style else '，style=' + style}")
 
     except InterruptedError:
         update_job(job_id, status="cancelled", message="任务已被终止",
@@ -433,7 +326,6 @@ def synthesize():
       ref_audio (必填): 服务端参考音频路径（先用 /api/upload 上传得到 local_path）
       text  或 texts (必填): 待合成文本，text 为单条，texts 为多条
       lang (可选): 合成语种，默认 zh
-      ref_text (可选): 参考音频逐字转写；VoxCPM2 未提供时自动转写并缓存
       title (可选): 任务标题
     """
     data = request.get_json(silent=True) or {}
@@ -458,19 +350,7 @@ def synthesize():
         return jsonify({"error": str(e)}), 400
 
     title = (data.get("title") or "").strip()
-    raw_ref_text = str(data.get("ref_text") or "").strip()
-    engine = getattr(config, "TTS_ENGINE", "confucius-tts")
-    if raw_ref_text and engine != "voxcpm":
-        return jsonify({"error": "当前合成引擎不支持 ref_text 续写克隆，请去掉该字段",
-                        "code": "unsupported_ref_text"}), 400
-    parsed_ref = {"ref_audio": ref_audio, "ref_sha256": file_sha256(ref_audio),
-                  "ref_text": raw_ref_text, "style": ""}
-    _apply_reference_transcript(parsed_ref)
-    ref_text = parsed_ref["ref_text"]
-    if len(ref_text) > MAX_SYNC_TEXT_CHARS:
-        return jsonify({"error": f"ref_text 最多 {MAX_SYNC_TEXT_CHARS} 字符",
-                        "code": "invalid_text"}), 400
-    job_id = build_job_id(ref_audio, texts, lang, ref_text=ref_text)
+    job_id = build_job_id(ref_audio, texts, lang)
 
     existing = get_job(job_id)
     if existing:
@@ -487,7 +367,7 @@ def synthesize():
                             "job_id": job_id}), 409
 
     job = create_job(job_id, texts=texts, ref_audio=ref_audio, lang=lang,
-                     title=title, message="已排队", ref_text=ref_text)
+                     title=title, message="已排队")
     os.makedirs(get_job_dir(job_id), exist_ok=True)
     _start_job(job_id)
 
@@ -721,8 +601,6 @@ def _sync_response(job: dict, parsed: dict, cache_hit: bool,
         "style_warning": job.get("style_warning") or None,
         "pace": job.get("pace", "normal"),
         "tempo": float(job.get("tempo") or 1.0),
-        "voice_slots": job.get("voice_slots"),
-        "voice_match": next(iter(job.get("voice_match") or []), None),
         "audio": {
             "url": descriptor.get("url", ""),
             "filename": descriptor.get("filename", ""),
@@ -738,7 +616,6 @@ def _sync_response(job: dict, parsed: dict, cache_hit: bool,
             "sha256": parsed["ref_sha256"],
             "duration": round(parsed["ref_duration"], 3),
             "clone_mode": "prompt+reference" if parsed["ref_text"] else "reference",
-            "transcript_source": parsed.get("ref_text_source"),
         },
         "cache": {"hit": cache_hit},
         "queue_wait_ms": queue_wait_ms,
@@ -754,15 +631,13 @@ def synthesize_sync():
       text (必填): 待合成文本，最多 500 字符
       ref_audio (multipart): 参考音频文件，3–10 秒最佳
       ref_audio_path (JSON): 服务端 data/ 内的参考音频路径
-      ref_text (可选): 参考音频的逐字转写；提供时启用续写克隆。未提供且未用
-        style 时，VoxCPM2 会自动转写参考音频一次并缓存，走“参考音频+逐字转写”
-        的续写克隆（音色跨句更稳）；带 style 的请求保持仅参考克隆
+      ref_text (可选): 参考音频的逐字转写；提供时启用续写克隆
+      style (可选): 语气/节奏指令，如「口语化 自然 有起伏」，最多 40 字符
       include_words (可选): 是否返回逐词转录，默认 false
       language (可选): 合成语种，默认 zh；VoxCPM2 支持 zh/en
       timeout_ms (可选): 服务端等待上限，默认 180000，最大 600000
 
-    VoxCPM2 后端会按 config.TTS_SYNC_CANDIDATES 生成多颗音色种子候选，并按
-    与参考音频的说话人相似度择优；输出统一归一到 config.VOXCPM_LOUDNESS_LUFS。
+    合成只使用模型原生能力：参考音频克隆音色，style 作为指令前缀交给模型。
     等待超时返回 202 与 job_id，任务继续执行，可按 job_id 取回结果。
     """
     started = time.time()
@@ -773,16 +648,12 @@ def synthesize_sync():
         print(f"[TTS][sync] 请求被拒绝 ({error.code}): {error}")
         return jsonify({"error": str(error), "code": error.code,
                         "request_id": request_id}), error.status
-    _apply_reference_transcript(parsed)
 
-    voice_slots = _sync_voice_slots()
     job_id = build_job_id(parsed["ref_audio"], [parsed["text"]], parsed["lang"],
                           ref_text=parsed["ref_text"],
                           include_words=parsed["include_words"],
                           style=parsed["style"],
-                          cfg_value=_style_cfg_value() if parsed["style"] else None,
-                          pace=parsed["pace"], tempo=parsed["tempo"],
-                          voice_slots=voice_slots)
+                          pace=parsed["pace"], tempo=parsed["tempo"])
     queue_started = time.time()
     cache_hit = False
     job = get_job(job_id)
@@ -802,7 +673,7 @@ def synthesize_sync():
                              ref_text=parsed["ref_text"],
                              include_words=parsed["include_words"],
                              style=parsed["style"], pace=parsed["pace"],
-                             tempo=parsed["tempo"], voice_slots=voice_slots)
+                             tempo=parsed["tempo"])
             os.makedirs(get_job_dir(job_id), exist_ok=True)
             _start_job(job_id)
             print(f"[TTS][sync] 已提交 {job_id}: ref={os.path.basename(parsed['ref_audio'])}, "

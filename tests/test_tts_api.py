@@ -29,13 +29,6 @@ from services.tts_api import tts_bp
 TERMINAL = ("completed", "error", "cancelled")
 
 
-@pytest.fixture(autouse=True)
-def _stub_reference_transcript(monkeypatch):
-    """自动参考转写需要 ASR：路由测试里默认替换为不可用桩。"""
-    monkeypatch.setattr("services.tts_api.reference_transcript",
-                        lambda path, sha=None: ("", "unavailable"))
-
-
 @pytest.fixture()
 def job_root(tmp_path, monkeypatch):
     """把 TTS 产物目录隔离到临时目录（保持 TTS_JOB_DIR 位于 RESULT_DIR 之下）"""
@@ -90,8 +83,7 @@ def _wait_terminal(client, job_id, timeout=10.0):
 
 def _fake_synthesize(texts, ref_audio, job_id, lang=tts_direct.DEFAULT_LANG,
                      cancel_check=None, progress_cb=None, ref_text="", style="",
-                     cfg_value=None, pace="normal", tempo=1.0,
-                     allowed_langs=None, voice_slots=None):
+                     pace="normal", tempo=1.0, allowed_langs=None):
     """桩：为每条文本写一个假 WAV，并按真实实现上报进度"""
     job_dir = tts_direct.get_job_dir(job_id)
     os.makedirs(job_dir, exist_ok=True)
@@ -157,27 +149,11 @@ class TestTtsDirectValidation:
         assert plain == again, "参考转写为空时保持既有缓存身份"
         assert plain != prompt, "续写克隆必须与参考克隆区分缓存"
 
-    def test_style_job_id_tracks_verification_protocol(self, ref_audio, monkeypatch):
-        """校验策略升级后旧 style 任务必须失效；无 style 的任务身份不变。"""
-        from pipeline import tts_direct as direct
-
-        plain_before = direct.build_job_id(ref_audio, ["你好"], "zh")
-        styled_before = direct.build_job_id(ref_audio, ["你好"], "zh",
-                                            style="语气温柔")
-        monkeypatch.setattr(direct, "STYLE_PROTOCOL", direct.STYLE_PROTOCOL + 1)
-        assert direct.build_job_id(ref_audio, ["你好"], "zh") == plain_before
-        assert direct.build_job_id(ref_audio, ["你好"], "zh",
-                                   style="语气温柔") != styled_before
-
-    def test_style_job_id_tracks_guidance_strength(self, ref_audio):
-        """不同 cfg 会产生不同波形，不能共用同一个任务身份。"""
-        from pipeline import tts_direct as direct
-
-        weak = direct.build_job_id(ref_audio, ["你好"], "zh", style="语气温柔",
-                                   cfg_value=2.0)
-        strong = direct.build_job_id(ref_audio, ["你好"], "zh", style="语气温柔",
-                                     cfg_value=2.8)
-        assert weak != strong
+    def test_style_changes_job_id(self, ref_audio):
+        plain = tts_direct.build_job_id(ref_audio, ["你好"], "zh")
+        styled = tts_direct.build_job_id(ref_audio, ["你好"], "zh",
+                                         style="语气温柔")
+        assert plain != styled
 
     def test_job_id_tracks_pace_and_tempo(self, ref_audio):
         base = tts_direct.build_job_id(ref_audio, ["你好"], "zh")
@@ -437,34 +413,3 @@ class TestTtsApi:
         assert resp.status_code == 200
         assert not os.path.isdir(os.path.join(job_root, job_id))
         assert client.get(f"/api/tts/{job_id}").status_code == 404
-
-
-def test_async_synthesize_uses_auto_reference_transcript(client, job_root,
-                                                         ref_audio, monkeypatch):
-    monkeypatch.setattr(config, "TTS_ENGINE", "voxcpm")
-    monkeypatch.setattr("services.tts_api.reference_transcript",
-                        lambda path, sha=None: ("参考音频逐字转写。", "transcribed"))
-    seen = {}
-    original = _fake_synthesize
-
-    def recording(texts, ref_audio, job_id, **kwargs):
-        seen.update(kwargs)
-        return original(texts, ref_audio, job_id, **kwargs)
-
-    monkeypatch.setattr("services.tts_api.synthesize_texts", recording)
-    resp = client.post("/api/tts/synthesize",
-                       json={"ref_audio": ref_audio, "texts": ["异步续写"]})
-    assert resp.status_code == 202, resp.get_json()
-    final = _wait_terminal(client, resp.get_json()["job_id"])
-    assert final["status"] == "completed"
-    assert seen.get("ref_text") == "参考音频逐字转写。"
-
-
-def test_async_ref_text_rejected_for_non_voxcpm_engine(client, job_root,
-                                                       ref_audio, monkeypatch):
-    monkeypatch.setattr(config, "TTS_ENGINE", "confucius-tts")
-    resp = client.post("/api/tts/synthesize",
-                       json={"ref_audio": ref_audio, "text": "引擎",
-                             "ref_text": "参考转写"})
-    assert resp.status_code == 400
-    assert resp.get_json()["code"] == "unsupported_ref_text"
