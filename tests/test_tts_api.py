@@ -327,6 +327,27 @@ class TestTtsApi:
         result = client.get(f"/api/tts/{job_id}/result").get_json()
         assert result["texts"] == ["单条文本"]
 
+    def test_synthesize_batch_with_style_uses_same_instruction_path(
+            self, client, job_root, ref_audio, monkeypatch):
+        monkeypatch.setattr(config, "TTS_ENGINE", "voxcpm")
+        seen = {}
+
+        def recording(texts, ref_audio, job_id, **kwargs):
+            seen.update(kwargs)
+            return _fake_synthesize(texts, ref_audio, job_id, **kwargs)
+
+        monkeypatch.setattr("services.tts_api.synthesize_texts", recording)
+        resp = client.post("/api/tts/synthesize", json={
+            "ref_audio": ref_audio, "texts": ["第一句", "第二句"],
+            "style": "温柔 讲故事。"})
+        assert resp.status_code == 202, resp.get_json()
+        job_id = resp.get_json()["job_id"]
+        _wait_terminal(client, job_id)
+        assert seen["style"] == "温柔 讲故事"
+        result = client.get(f"/api/tts/{job_id}/result").get_json()
+        assert result["style"] == "温柔 讲故事"
+        assert result["output_count"] == 2
+
     def test_resubmit_reuses_only_same_narration_policy(self, client, job_root,
                                                         ref_audio, monkeypatch):
         monkeypatch.setattr("services.tts_api.synthesize_texts",

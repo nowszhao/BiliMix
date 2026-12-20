@@ -326,7 +326,10 @@ def synthesize():
       ref_audio (必填): 服务端参考音频路径（先用 /api/upload 上传得到 local_path）
       text  或 texts (必填): 待合成文本，text 为单条，texts 为多条
       lang (可选): 合成语种，默认 zh
+      style (可选): 语气/节奏指令，最多 40 字符；仅 VoxCPM2 支持
       title (可选): 任务标题
+
+    与同步接口共用同一条“参考克隆 + 指令前缀”链路，一次加载模型可合成多条。
     """
     data = request.get_json(silent=True) or {}
 
@@ -350,7 +353,15 @@ def synthesize():
         return jsonify({"error": str(e)}), 400
 
     title = (data.get("title") or "").strip()
-    job_id = build_job_id(ref_audio, texts, lang)
+    try:
+        style = _normalize_style(data.get("style"))
+    except _SyncError as error:
+        return jsonify({"error": str(error), "code": error.code}), 400
+    engine = getattr(config, "TTS_ENGINE", "confucius-tts")
+    if style and engine != "voxcpm":
+        return jsonify({"error": "当前合成引擎不支持 style 语气指令，请去掉该字段",
+                        "code": "unsupported_style"}), 400
+    job_id = build_job_id(ref_audio, texts, lang, style=style)
 
     existing = get_job(job_id)
     if existing:
@@ -367,12 +378,12 @@ def synthesize():
                             "job_id": job_id}), 409
 
     job = create_job(job_id, texts=texts, ref_audio=ref_audio, lang=lang,
-                     title=title, message="已排队")
+                     title=title, message="已排队", style=style)
     os.makedirs(get_job_dir(job_id), exist_ok=True)
     _start_job(job_id)
 
     print(f"[TTS] 任务已提交 {job_id}: {len(texts)} 条文本, lang={lang}, "
-          f"ref={os.path.basename(ref_audio)}")
+          f"ref={os.path.basename(ref_audio)}, style={style or '-'}")
     return jsonify({"job_id": job_id, "status": job["status"],
                     "text_count": len(texts), "lang": lang}), 202
 
