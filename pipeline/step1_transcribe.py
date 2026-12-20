@@ -4,6 +4,7 @@ Step 1: WhisperX 转录模块
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -192,6 +193,7 @@ def transcribe(audio_path: str, output_dir: str = None, diarize=None,
         diarize: 是否做说话人分离；默认取 WHISPERX_DIARIZE
         language: 识别语种；默认取 WHISPERX_LANGUAGE。合成音频的词级回读
             必须显式传入与合成语种一致的值，否则英文模型会误识别中文。
+            传 "auto" 时不带 --language，由 WhisperX 自动识别。
 
     Returns:
         dict: WhisperX 转录结果 (segments + word_segments)
@@ -203,6 +205,9 @@ def transcribe(audio_path: str, output_dir: str = None, diarize=None,
 
     diarize = bool(getattr(config, "WHISPERX_DIARIZE", False)) if diarize is None else diarize
     language = language or config.WHISPERX_LANGUAGE
+    # "auto" lets WhisperX detect the language; used for reference clips whose
+    # language is not known in advance (no --language flag is passed).
+    auto_language = str(language).strip().lower() == "auto"
     from pipeline.dubbing_plan import file_sha256, canonical_hash
     source_fingerprint = canonical_hash({"audio": file_sha256(audio_path),
         "model": config.WHISPERX_MODEL, "language": language,
@@ -228,10 +233,10 @@ def transcribe(audio_path: str, output_dir: str = None, diarize=None,
         "--device", config.WHISPERX_DEVICE,
         "--compute_type", config.WHISPERX_COMPUTE_TYPE,
         "--batch_size", str(config.WHISPERX_BATCH_SIZE),
-        "--language", language,
-        "--output_dir", output_dir,
-        "--output_format", "json",
     ]
+    if not auto_language:
+        cmd += ["--language", language]
+    cmd += ["--output_dir", output_dir, "--output_format", "json"]
 
     # CPU 多线程加速：whisperx 默认只用 4 线程，多核机器显式指定线程数
     threads = getattr(config, "WHISPERX_THREADS", 0)
@@ -288,7 +293,13 @@ def transcribe(audio_path: str, output_dir: str = None, diarize=None,
         transcription = json.load(f)
 
     # 检测并补录 VAD/对齐漏检的语音片段
-    transcription = _fill_transcription_gaps(transcription, audio_path, language)
+    fill_language = language
+    if auto_language:
+        # WhisperX's JSON "language" field is not reliable for auto-detection;
+        # the transcript script decides between Chinese and other languages.
+        sample = "".join(seg.get("text", "") for seg in transcription.get("segments", []))
+        fill_language = "zh" if re.search(r"[\u3400-\u9fff]", sample) else "en"
+    transcription = _fill_transcription_gaps(transcription, audio_path, fill_language)
     transcription["_source_fingerprint"] = source_fingerprint
     # 补录结果落盘，避免下次读缓存时重复补录
     with open(json_path, "w", encoding="utf-8") as f:

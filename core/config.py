@@ -109,6 +109,9 @@ VOXCPM_SOFT_CPS = (4.2, 7.0)
 VOXCPM_SEED_POLICY = "voice"
 # 非同步链路（配音等）每句的候选数；同步接口用 TTS_SYNC_CANDIDATES 覆盖
 VOXCPM_VOICE_SLOTS = 1
+# 未显式提供 ref_text 且未用 style 时，自动转写参考音频一次并缓存，走
+# “参考音频 + 逐字转写”的续写克隆（跨句、跨语种音色比仅参考克隆更稳）
+VOXCPM_AUTO_REF_TEXT = True
 # 输出响度归一（EBU R128 综合响度 LUFS / 真峰值 dBTP）；LUFS=None 关闭
 VOXCPM_LOUDNESS_LUFS = -16.0
 VOXCPM_LOUDNESS_PEAK = -1.5

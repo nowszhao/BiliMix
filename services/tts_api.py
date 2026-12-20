@@ -44,6 +44,7 @@ from pipeline.tts_direct import (
 from pipeline.dubbing_plan import file_sha256
 from pipeline.media_io import _probe_audio_duration
 from pipeline.tts_words import instruction_spoken
+from pipeline.ref_transcript import reference_transcript
 from pipeline import voice_match
 from core.processes import _kill_task_subprocesses
 
@@ -241,6 +242,25 @@ def _analyze_output(job_id: str, output: dict, lang: str) -> dict:
                 "path": "", "url": "", "items": [], "warnings": []}
 
 
+def _apply_reference_transcript(parsed):
+    """未给 ref_text 且未用 style 时，自动转写参考音频一次并缓存。
+
+    这会让 VoxCPM2 走“参考音频 + 逐字转写”的续写克隆（终极克隆），跨句、跨语种
+    音色都比仅参考克隆更稳。带 style 的请求不启用：续写克隆会忽略语气指令，
+    这类请求继续走“仅参考克隆 + 候选音色回退”的链路。
+    """
+    source = "request" if parsed.get("ref_text") else None
+    if (not parsed.get("ref_text") and not parsed.get("style")
+            and getattr(config, "TTS_ENGINE", "") == "voxcpm"
+            and bool(getattr(config, "VOXCPM_AUTO_REF_TEXT", True))):
+        text, origin = reference_transcript(parsed["ref_audio"], parsed.get("ref_sha256"))
+        source = origin
+        if text:
+            parsed["ref_text"] = text
+    parsed["ref_text_source"] = source
+    return parsed
+
+
 def _below_voice_minimum(matches):
     """择优后的最佳候选仍未达到说话人相似度阈值。"""
     return any(match.get("applied") and match.get("below_minimum")
@@ -413,6 +433,7 @@ def synthesize():
       ref_audio (必填): 服务端参考音频路径（先用 /api/upload 上传得到 local_path）
       text  或 texts (必填): 待合成文本，text 为单条，texts 为多条
       lang (可选): 合成语种，默认 zh
+      ref_text (可选): 参考音频逐字转写；VoxCPM2 未提供时自动转写并缓存
       title (可选): 任务标题
     """
     data = request.get_json(silent=True) or {}
@@ -437,7 +458,19 @@ def synthesize():
         return jsonify({"error": str(e)}), 400
 
     title = (data.get("title") or "").strip()
-    job_id = build_job_id(ref_audio, texts, lang)
+    raw_ref_text = str(data.get("ref_text") or "").strip()
+    engine = getattr(config, "TTS_ENGINE", "confucius-tts")
+    if raw_ref_text and engine != "voxcpm":
+        return jsonify({"error": "当前合成引擎不支持 ref_text 续写克隆，请去掉该字段",
+                        "code": "unsupported_ref_text"}), 400
+    parsed_ref = {"ref_audio": ref_audio, "ref_sha256": file_sha256(ref_audio),
+                  "ref_text": raw_ref_text, "style": ""}
+    _apply_reference_transcript(parsed_ref)
+    ref_text = parsed_ref["ref_text"]
+    if len(ref_text) > MAX_SYNC_TEXT_CHARS:
+        return jsonify({"error": f"ref_text 最多 {MAX_SYNC_TEXT_CHARS} 字符",
+                        "code": "invalid_text"}), 400
+    job_id = build_job_id(ref_audio, texts, lang, ref_text=ref_text)
 
     existing = get_job(job_id)
     if existing:
@@ -454,7 +487,7 @@ def synthesize():
                             "job_id": job_id}), 409
 
     job = create_job(job_id, texts=texts, ref_audio=ref_audio, lang=lang,
-                     title=title, message="已排队")
+                     title=title, message="已排队", ref_text=ref_text)
     os.makedirs(get_job_dir(job_id), exist_ok=True)
     _start_job(job_id)
 
@@ -705,6 +738,7 @@ def _sync_response(job: dict, parsed: dict, cache_hit: bool,
             "sha256": parsed["ref_sha256"],
             "duration": round(parsed["ref_duration"], 3),
             "clone_mode": "prompt+reference" if parsed["ref_text"] else "reference",
+            "transcript_source": parsed.get("ref_text_source"),
         },
         "cache": {"hit": cache_hit},
         "queue_wait_ms": queue_wait_ms,
@@ -720,7 +754,9 @@ def synthesize_sync():
       text (必填): 待合成文本，最多 500 字符
       ref_audio (multipart): 参考音频文件，3–10 秒最佳
       ref_audio_path (JSON): 服务端 data/ 内的参考音频路径
-      ref_text (可选): 参考音频的逐字转写；提供时启用续写克隆
+      ref_text (可选): 参考音频的逐字转写；提供时启用续写克隆。未提供且未用
+        style 时，VoxCPM2 会自动转写参考音频一次并缓存，走“参考音频+逐字转写”
+        的续写克隆（音色跨句更稳）；带 style 的请求保持仅参考克隆
       include_words (可选): 是否返回逐词转录，默认 false
       language (可选): 合成语种，默认 zh；VoxCPM2 支持 zh/en
       timeout_ms (可选): 服务端等待上限，默认 180000，最大 600000
@@ -737,6 +773,7 @@ def synthesize_sync():
         print(f"[TTS][sync] 请求被拒绝 ({error.code}): {error}")
         return jsonify({"error": str(error), "code": error.code,
                         "request_id": request_id}), error.status
+    _apply_reference_transcript(parsed)
 
     voice_slots = _sync_voice_slots()
     job_id = build_job_id(parsed["ref_audio"], [parsed["text"]], parsed["lang"],

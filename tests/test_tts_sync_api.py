@@ -112,6 +112,9 @@ def stubs(monkeypatch):
     monkeypatch.setattr(config, "TTS_ENGINE", "voxcpm")
     monkeypatch.setattr("services.tts_api.synthesize_texts", _fake_synthesize)
     monkeypatch.setattr(tts_words, "analyze_words", _fake_analyze_words)
+    # 自动参考转写默认关闭于测试：需要的用例自行替换为可控桩
+    monkeypatch.setattr("services.tts_api.reference_transcript",
+                        lambda path, sha=None: ("", "unavailable"))
     return monkeypatch
 
 
@@ -586,3 +589,90 @@ def test_style_fallback_can_be_disabled(client, job_root, ref_wav, stubs,
     assert payload["status"] == "completed"
     assert payload["style_applied"] is True
     assert calls == ["语气温柔"]
+
+
+def test_auto_reference_transcript_enables_continuation_clone(
+        client, job_root, ref_wav, stubs, monkeypatch):
+    calls = []
+
+    def fake_transcript(path, sha=None):
+        calls.append((path, sha))
+        return "这是参考音频的逐字转写。", "transcribed"
+
+    monkeypatch.setattr("services.tts_api.reference_transcript", fake_transcript)
+    seen = {}
+    original = _fake_synthesize
+
+    def recording(texts, ref_audio, job_id, **kwargs):
+        seen.update(kwargs)
+        return original(texts, ref_audio, job_id, **kwargs)
+
+    stubs.setattr("services.tts_api.synthesize_texts", recording)
+    payload = _multipart(client, ref_wav, text="续写克隆默认路径").get_json()
+    assert payload["status"] == "completed"
+    assert payload["reference"]["clone_mode"] == "prompt+reference"
+    assert payload["reference"]["transcript_source"] == "transcribed"
+    assert seen["ref_text"] == "这是参考音频的逐字转写。"
+    assert calls and calls[0][1], "自动转写应带参考音频哈希以复用缓存"
+
+
+def test_explicit_ref_text_skips_transcription(client, job_root, ref_wav, stubs,
+                                               monkeypatch):
+    def must_not_call(*args, **kwargs):
+        raise AssertionError("显式提供 ref_text 时不应触发自动转写")
+
+    monkeypatch.setattr("services.tts_api.reference_transcript", must_not_call)
+    seen = {}
+    original = _fake_synthesize
+
+    def recording(texts, ref_audio, job_id, **kwargs):
+        seen.update(kwargs)
+        return original(texts, ref_audio, job_id, **kwargs)
+
+    stubs.setattr("services.tts_api.synthesize_texts", recording)
+    payload = _multipart(client, ref_wav, text="显式转写",
+                         ref_text="现成的参考转写").get_json()
+    assert payload["reference"]["clone_mode"] == "prompt+reference"
+    assert payload["reference"]["transcript_source"] == "request"
+    assert seen["ref_text"] == "现成的参考转写"
+
+
+def test_style_requests_keep_reference_only_clone(client, job_root, ref_wav,
+                                                  stubs, monkeypatch):
+    def must_not_call(*args, **kwargs):
+        raise AssertionError("带 style 的请求不应自动转写（续写克隆忽略指令）")
+
+    monkeypatch.setattr("services.tts_api.reference_transcript", must_not_call)
+    seen = {}
+    original = _fake_synthesize
+
+    def recording(texts, ref_audio, job_id, **kwargs):
+        seen.update(kwargs)
+        return original(texts, ref_audio, job_id, **kwargs)
+
+    stubs.setattr("services.tts_api.synthesize_texts", recording)
+    payload = _multipart(client, ref_wav, text="带语气", style="语气温柔").get_json()
+    assert payload["status"] == "completed"
+    assert payload["reference"]["clone_mode"] == "reference"
+    assert payload["reference"]["transcript_source"] is None
+    assert seen["ref_text"] == ""
+
+
+def test_unavailable_transcript_falls_back_to_reference_clone(
+        client, job_root, ref_wav, stubs):
+    payload = _multipart(client, ref_wav, text="转写不可用回退").get_json()
+    assert payload["status"] == "completed"
+    assert payload["reference"]["clone_mode"] == "reference"
+    assert payload["reference"]["transcript_source"] == "unavailable"
+
+
+def test_auto_reference_transcript_can_be_disabled(client, job_root, ref_wav,
+                                                    stubs, monkeypatch):
+    def must_not_call(*args, **kwargs):
+        raise AssertionError("自动转写开关关闭时不应转写")
+
+    monkeypatch.setattr(config, "VOXCPM_AUTO_REF_TEXT", False)
+    monkeypatch.setattr("services.tts_api.reference_transcript", must_not_call)
+    payload = _multipart(client, ref_wav, text="关闭自动转写").get_json()
+    assert payload["reference"]["clone_mode"] == "reference"
+    assert payload["reference"]["transcript_source"] is None

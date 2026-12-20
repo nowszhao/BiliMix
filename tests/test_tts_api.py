@@ -29,6 +29,13 @@ from services.tts_api import tts_bp
 TERMINAL = ("completed", "error", "cancelled")
 
 
+@pytest.fixture(autouse=True)
+def _stub_reference_transcript(monkeypatch):
+    """自动参考转写需要 ASR：路由测试里默认替换为不可用桩。"""
+    monkeypatch.setattr("services.tts_api.reference_transcript",
+                        lambda path, sha=None: ("", "unavailable"))
+
+
 @pytest.fixture()
 def job_root(tmp_path, monkeypatch):
     """把 TTS 产物目录隔离到临时目录（保持 TTS_JOB_DIR 位于 RESULT_DIR 之下）"""
@@ -430,3 +437,34 @@ class TestTtsApi:
         assert resp.status_code == 200
         assert not os.path.isdir(os.path.join(job_root, job_id))
         assert client.get(f"/api/tts/{job_id}").status_code == 404
+
+
+def test_async_synthesize_uses_auto_reference_transcript(client, job_root,
+                                                         ref_audio, monkeypatch):
+    monkeypatch.setattr(config, "TTS_ENGINE", "voxcpm")
+    monkeypatch.setattr("services.tts_api.reference_transcript",
+                        lambda path, sha=None: ("参考音频逐字转写。", "transcribed"))
+    seen = {}
+    original = _fake_synthesize
+
+    def recording(texts, ref_audio, job_id, **kwargs):
+        seen.update(kwargs)
+        return original(texts, ref_audio, job_id, **kwargs)
+
+    monkeypatch.setattr("services.tts_api.synthesize_texts", recording)
+    resp = client.post("/api/tts/synthesize",
+                       json={"ref_audio": ref_audio, "texts": ["异步续写"]})
+    assert resp.status_code == 202, resp.get_json()
+    final = _wait_terminal(client, resp.get_json()["job_id"])
+    assert final["status"] == "completed"
+    assert seen.get("ref_text") == "参考音频逐字转写。"
+
+
+def test_async_ref_text_rejected_for_non_voxcpm_engine(client, job_root,
+                                                       ref_audio, monkeypatch):
+    monkeypatch.setattr(config, "TTS_ENGINE", "confucius-tts")
+    resp = client.post("/api/tts/synthesize",
+                       json={"ref_audio": ref_audio, "text": "引擎",
+                             "ref_text": "参考转写"})
+    assert resp.status_code == 400
+    assert resp.get_json()["code"] == "unsupported_ref_text"
