@@ -124,7 +124,8 @@ VoxCPM2 的中文语速实测约 5.5–6.8 字/秒，因此该后端使用独立
 | `TTS_SYNC_CANDIDATES` | `3` | 同步接口候选数：生成多条合格候选，用项目同款 pyannote 说话人嵌入挑与参考最接近的一条 |
 | `VOXCPM_LOUDNESS_LUFS` / `VOXCPM_LOUDNESS_PEAK` | `-16.0` / `-1.5` | 每条产物写入前的响度归一目标（EBU R128 LUFS / dBTP），设为 `None` 关闭 |
 | `TTS_STYLE_CFG_VALUE` | `2.4` | 带 `style` 时抬高的引导强度；过高会把克隆音色带偏 |
-| `TTS_VOICE_MATCH_MIN` | `0.55` | 候选相似度参考阈值，低于它会在 `voice_match.below_minimum` 标记 |
+| `TTS_VOICE_MATCH_MIN` | `0.55` | 候选相似度阈值，低于它会在 `voice_match.below_minimum` 标记 |
+| `TTS_STYLE_IDENTITY_FALLBACK` | `true` | 带 `style` 时若最佳候选仍低于阈值，自动丢弃指令重合成（`style_warning=voice_identity_fallback`）；设为 `false` 则保留语气指令并只做标记 |
 
 种子策略、候选数、响度目标都进入合成参数与任务身份，修改后旧缓存自动失效。同步接口在响应里返回 `voice_slots` 与 `voice_match`（各候选相似度、最终槽位、是否改写）；嵌入模型不可耗时退回语速候选并在 `voice_match` 中说明，不会让请求失败。
 

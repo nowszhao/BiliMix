@@ -241,6 +241,12 @@ def _analyze_output(job_id: str, output: dict, lang: str) -> dict:
                 "path": "", "url": "", "items": [], "warnings": []}
 
 
+def _below_voice_minimum(matches):
+    """择优后的最佳候选仍未达到说话人相似度阈值。"""
+    return any(match.get("applied") and match.get("below_minimum")
+               for match in matches or [])
+
+
 def _select_voice_takes(outputs, ref_audio):
     """按说话人相似度在候选里挑最像参考的一条。
 
@@ -291,6 +297,8 @@ def _run_job(job_id: str):
             update_job(job_id, progress=max(1, pct),
                        message=f"合成中 ({current}/{current_total})")
 
+        takes = {"matches": []}
+
         def _synthesize(current_style):
             result = synthesize_texts(
                 texts, ref_audio, job_id, lang=lang,
@@ -309,6 +317,7 @@ def _run_job(job_id: str):
             # 多候选时按说话人相似度重选一条（写回缓存产物后再 pin 成 speech.wav）。
             # 每次都覆盖：指令回退重合成后不能残留上一次候选的结论。
             result, matches = _select_voice_takes(result, ref_audio)
+            takes["matches"] = matches
             update_job(job_id, voice_match=matches)
             if job.get("mode") == "sync":
                 result = _pin_sync_audio(job_id, result)
@@ -331,6 +340,14 @@ def _run_job(job_id: str):
             if style_warning:
                 print(f"[TTS] 语气指令未被引擎正确消费（{style_warning}），"
                       f"回退为无指令合成 {job_id}")
+                verified = None
+                style_applied = False
+                outputs = _synthesize("")
+            elif (style_applied and _below_voice_minimum(takes["matches"])
+                    and bool(getattr(config, "TTS_STYLE_IDENTITY_FALLBACK", True))):
+                # 指令把音色带偏到阈值以下：宁可少一层语气，也不交付“换了个人”的声音
+                style_warning = "voice_identity_fallback"
+                print(f"[TTS] 风格指令使音色相似度低于阈值，回退为无指令合成 {job_id}")
                 verified = None
                 style_applied = False
                 outputs = _synthesize("")

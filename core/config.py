@@ -115,6 +115,8 @@ VOXCPM_LOUDNESS_PEAK = -1.5
 # 同步接口：同一次请求生成多颗候选，按说话人相似度挑最像参考的一条
 TTS_SYNC_CANDIDATES = 3
 TTS_VOICE_MATCH_MIN = 0.55
+# 带 style 的候选都没有达到上面的相似度阈值时，自动丢弃指令重新合成（更保音色）
+TTS_STYLE_IDENTITY_FALLBACK = True
 # 带 style 指令时抬高的 CFG 引导强度（默认 2.0 下指令几乎无效）
 TTS_STYLE_CFG_VALUE = 2.4
 

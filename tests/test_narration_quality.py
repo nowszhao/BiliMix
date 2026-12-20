@@ -300,6 +300,7 @@ def test_worker_from_foreign_cwd_reproducible_across_order_and_cache(tmp_path, f
 def test_dispatch_never_returns_partial_narration(tmp_path, monkeypatch, fake_engine, workers):
     from core import config
     from pipeline.step3_tts_confucius import synthesize_sentences_with_confucius_tts
+    monkeypatch.setattr(config, 'TTS_ENGINE', 'confucius-tts')
     monkeypatch.setattr(config, 'CONFUCIUS4_TTS_ROOT', str(fake_engine))
     monkeypatch.setattr(config, 'CONFUCIUS4_TTS_PYTHON', sys.executable)
     monkeypatch.setattr(config, 'CONFUCIUS4_TTS_NUM_WORKERS', workers)

@@ -529,3 +529,60 @@ def test_sync_survives_voice_match_failure(client, job_root, ref_wav, stubs,
     payload = _multipart(client, ref_wav, text="择优不可用").get_json()
     assert payload["status"] == "completed"
     assert payload["voice_match"] is None, "音色模型不可用时保留语速候选，不报错"
+
+
+def test_style_falls_back_when_voice_identity_is_below_threshold(
+        client, job_root, ref_wav, stubs, monkeypatch):
+    """候选都没达到说话人相似度阈值时，丢弃语气指令重新合成，避免“换人”。"""
+    calls = []
+    original = _fake_synthesize
+
+    def recording(texts, ref_audio, job_id, **kwargs):
+        calls.append(kwargs.get("style", ""))
+        return original(texts, ref_audio, job_id, **kwargs)
+
+    stubs.setattr("services.tts_api.synthesize_texts", recording)
+    state = {"count": 0}
+
+    def staged_select(output_path, reference_audio, min_similarity=None):
+        state["count"] += 1
+        if state["count"] == 1:
+            return {"applied": True, "selected_slot": 1, "primary_slot": 0,
+                    "changed": True, "similarity": 0.42, "below_minimum": True,
+                    "min_similarity": min_similarity,
+                    "candidates": [{"slot": 1, "seed": 2, "similarity": 0.42}]}
+        return {"applied": True, "selected_slot": 0, "primary_slot": 0,
+                "changed": False, "similarity": 0.71, "below_minimum": False,
+                "min_similarity": min_similarity,
+                "candidates": [{"slot": 0, "seed": 1, "similarity": 0.71}]}
+
+    monkeypatch.setattr("services.tts_api.voice_match.select_candidate", staged_select)
+    payload = _multipart(client, ref_wav, text="音色回退", style="语气温柔").get_json()
+    assert payload["status"] == "completed"
+    assert payload["style_applied"] is False
+    assert payload["style_warning"] == "voice_identity_fallback"
+    assert calls == ["语气温柔", ""], "音色不达标必须无指令重合成"
+    assert payload["voice_match"]["similarity"] == 0.71
+    assert payload["voice_match"]["below_minimum"] is False
+
+
+def test_style_fallback_can_be_disabled(client, job_root, ref_wav, stubs,
+                                        monkeypatch):
+    calls = []
+    original = _fake_synthesize
+
+    def recording(texts, ref_audio, job_id, **kwargs):
+        calls.append(kwargs.get("style", ""))
+        return original(texts, ref_audio, job_id, **kwargs)
+
+    stubs.setattr("services.tts_api.synthesize_texts", recording)
+    monkeypatch.setattr(config, "TTS_STYLE_IDENTITY_FALLBACK", False)
+    monkeypatch.setattr(
+        "services.tts_api.voice_match.select_candidate",
+        lambda *args, **kwargs: {"applied": True, "selected_slot": 1, "primary_slot": 0,
+                                 "changed": True, "similarity": 0.42,
+                                 "below_minimum": True, "candidates": []})
+    payload = _multipart(client, ref_wav, text="保留语气", style="语气温柔").get_json()
+    assert payload["status"] == "completed"
+    assert payload["style_applied"] is True
+    assert calls == ["语气温柔"]
