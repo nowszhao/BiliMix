@@ -103,21 +103,72 @@ def _ffmpeg_loudnorm(audio, sample_rate, target_lufs, peak_db):
         measured = _parse_loudnorm_json(first.stderr)
         if not measured:
             return None
-        chain = (f"loudnorm=I={target_lufs}:TP={peak_db}:LRA=7"
-                 f":measured_I={measured['input_i']}:measured_TP={measured['input_tp']}"
-                 f":measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}"
-                 f":offset={measured['target_offset']}:linear=true")
-        second = subprocess.run(
-            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", source,
-             "-af", chain, "-ar", str(int(sample_rate)), "-ac", "1",
-             "-c:a", "pcm_s16le", target],
-            capture_output=True, text=True, timeout=120)
-        if second.returncode != 0 or not os.path.isfile(target):
-            return None
-        normalized, out_rate = sf.read(target, dtype="float32")
-        if int(out_rate) != int(sample_rate) or normalized.size == 0:
-            return None
-        return np.asarray(normalized, dtype=np.float32).reshape(-1)
+        def run(extra):
+            chain = (f"loudnorm=I={target_lufs}:TP={peak_db}:LRA=7"
+                     f":measured_I={measured['input_i']}:measured_TP={measured['input_tp']}"
+                     f":measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}"
+                     f":offset={measured['target_offset']}" + extra)
+            second = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", source,
+                 "-af", chain, "-ar", str(int(sample_rate)), "-ac", "1",
+                 "-c:a", "pcm_s16le", target],
+                capture_output=True, text=True, timeout=120)
+            if second.returncode != 0 or not os.path.isfile(target):
+                return None
+            normalized, out_rate = sf.read(target, dtype="float32")
+            if int(out_rate) != int(sample_rate) or normalized.size == 0:
+                return None
+            return np.asarray(normalized, dtype=np.float32).reshape(-1)
+
+        return run(":linear=true")
+
+
+def _ffmpeg_gain_limiter(samples, sample_rate, target_lufs, peak_db, tolerance=0.25,
+                         max_iterations=10):
+    """Iterative gain + look-ahead limiter for quiet, high-crest takes.
+
+    ffmpeg's linear loudnorm pass is capped by the true-peak ceiling: a quiet
+    take with isolated spikes (typical of VoxCPM2 at low level) ends up far
+    below the target. Raising the body and limiting the peaks reaches the
+    target without clipping, so this pass runs only when needed.
+    """
+    import tempfile
+
+    import soundfile as sf
+
+    ffmpeg = _ffmpeg_path()
+    if not ffmpeg:
+        return None
+    with tempfile.TemporaryDirectory(prefix="bilimix-loudness-") as folder:
+        source = os.path.join(folder, "in.wav")
+        target = os.path.join(folder, "out.wav")
+        sf.write(source, np.asarray(samples, dtype=np.float32), sample_rate, subtype="FLOAT")
+        # Sit half a dB under the ceiling so inter-sample (true) peaks stay safe.
+        ceiling = 10.0 ** ((peak_db - 0.5) / 20.0)
+        start_lufs, _ = _measure(samples, sample_rate)
+        gain = target_lufs - start_lufs
+        best = None
+        for _ in range(max_iterations):
+            chain = (f"volume={gain:.2f}dB,alimiter=limit={ceiling:.4f}"
+                     ":attack=5:release=60:level=disabled")
+            run = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", source,
+                 "-af", chain, "-ar", str(int(sample_rate)), "-ac", "1",
+                 "-c:a", "pcm_s16le", target],
+                capture_output=True, text=True, timeout=120)
+            if run.returncode != 0 or not os.path.isfile(target):
+                return None
+            out, out_rate = sf.read(target, dtype="float32")
+            if int(out_rate) != int(sample_rate) or out.size == 0:
+                return None
+            out = np.asarray(out, dtype=np.float32).reshape(-1)
+            out_lufs, _ = _measure(out, sample_rate)
+            if best is None or abs(out_lufs - target_lufs) < abs(best[0] - target_lufs):
+                best = (out_lufs, out.copy())
+            if abs(out_lufs - target_lufs) <= tolerance:
+                break
+            gain += target_lufs - out_lufs
+        return best[1] if best else None
 
 
 def normalize_loudness(audio, sample_rate, target_lufs=DEFAULT_TARGET_LUFS,
@@ -143,6 +194,13 @@ def normalize_loudness(audio, sample_rate, target_lufs=DEFAULT_TARGET_LUFS,
     peak_limited = False
     try:
         output = _ffmpeg_loudnorm(samples, sample_rate, target_lufs, peak_db)
+        if output is not None:
+            measured_lufs, measured_peak = _measure(output, sample_rate)
+            if (abs(measured_lufs - target_lufs) > 0.8
+                    or measured_peak > peak_db + 0.6):
+                limited = _ffmpeg_gain_limiter(samples, sample_rate, target_lufs, peak_db)
+                if limited is not None:
+                    output, method, peak_limited = limited, "ffmpeg_gain_limiter", True
     except (OSError, subprocess.SubprocessError, ValueError):
         output = None
     if output is None:

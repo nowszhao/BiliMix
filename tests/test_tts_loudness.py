@@ -83,3 +83,14 @@ def test_fallback_limits_peak_instead_of_clipping(monkeypatch):
     assert info["method"] == "k_weighted_gain"
     assert info["peak_limited"] is True
     assert _peak_db(audio) <= -1.4
+
+
+def test_quiet_high_crest_take_still_reaches_target():
+    """低电平 + 高波峰因数（VoxCPM 常见输出）线性增益够不到目标，需动态限幅。"""
+    base = _sine(2.5, 0.012, SR).astype(np.float64)
+    base[::7200] = 0.55  # 稀疏尖峰把线性增益卡在峰值上限
+    audio, info = tts_loudness.normalize_loudness(base.astype(np.float32), SR, -16.0, -1.5)
+    assert info["method"] == "ffmpeg_gain_limiter"
+    assert info["peak_limited"] is True
+    assert tts_loudness.k_weighted_loudness(audio, SR) == pytest.approx(-16.0, abs=1.0)
+    assert _peak_db(audio) <= -1.2
